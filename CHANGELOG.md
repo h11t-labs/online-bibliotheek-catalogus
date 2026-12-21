@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.5](https://github.com/h11t-labs/online-bibliotheek-catalogus/compare/v3.0.4...v3.0.5) (2026-12-21)
+
+
+### Miscellaneous Chores
+
+* **deps:** upgrade all dependencies, Python 3.15 and uv 0.14 ([#61](https://github.com/h11t-labs/online-bibliotheek-catalogus/issues/61)) ([c9ec291](https://github.com/h11t-labs/online-bibliotheek-catalogus/commit/c9ec2919f6e24f2f1c3b117dc1308ee356e910c0))
+
 ## [3.0.4](https://github.com/h11t-labs/online-bibliotheek-catalogus/compare/v3.0.3...v3.0.4) (2026-10-17)
 
 
