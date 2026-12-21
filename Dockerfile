@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
-# python:3.14-slim as of 2026-08-09, digest-pinned so CI and Fly's remote builder resolve the same base — trades auto-updates for reproducibility; bump deliberately.
-FROM python:3.14-slim@sha256:a7fb1e634c4a578f9e0bd6327f11a3cde11b7a9395f48e24360c0988bcc5c2bc
+# python:3.15-slim as of 2026-12-21, digest-pinned so CI and Fly's remote builder resolve the same base — trades auto-updates for reproducibility; bump deliberately.
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
 # uv for fast, reproducible installs (uses the committed uv.lock)
 # Keep in step with the uv pin in .github/workflows/release-please.yml.
-COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14 /uv /uvx /bin/
 
 WORKDIR /app
 
