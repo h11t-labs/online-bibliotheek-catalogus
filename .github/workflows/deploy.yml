@@ -15,8 +15,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       # --extra recommend: scikit-learn backs the "meer zoals dit" build. Without it
@@ -38,14 +38,14 @@ jobs:
       contents: read
       packages: write          # push to GHCR
     steps:
-      - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@v6
         id: meta
         with:
           images: ${{ env.IMAGE }}
@@ -55,7 +55,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           push: true
@@ -73,10 +73,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')   # version tags only
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: superfly/flyctl-actions/setup-flyctl@master
         with:
-          version: 0.4.61   # pin flyctl so setup doesn't query GitHub for "latest" (rate-limit flake)
+          version: 0.5.39   # pin flyctl so setup doesn't query GitHub for "latest" (rate-limit flake)
 
       - name: Ensure catalog volume is at least 2 GB
         env:
@@ -166,7 +166,7 @@ jobs:
           # the web machine. Retries cover the brief window on a fresh scheduled
           # boot before 6PN/private DNS is ready.
           url="http://app.process.${app}.internal:8000/admin/refresh"
-          if flyctl machine run curlimages/curl:8.21.0 \
+          if flyctl machine run curlimages/curl:8.24.0 \
                --app "$app" \
                --name catalog-cron \
                --schedule daily \

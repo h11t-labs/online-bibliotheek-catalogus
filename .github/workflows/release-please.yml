@@ -26,13 +26,13 @@ jobs:
       # A GitHub App token (NOT the default GITHUB_TOKEN) so the tag/commit this
       # action pushes is treated as a real actor event — otherwise the vX.Y.Z tag
       # would NOT trigger deploy.yml and nothing would ship.
-      - uses: actions/create-github-app-token@v2
+      - uses: actions/create-github-app-token@v3
         id: app-token
         with:
           app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
 
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@v5
         id: release
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -47,19 +47,20 @@ jobs:
       # so the check fails loudly instead of auto-committing it.
       - name: Checkout release PR branch
         if: steps.release.outputs.prs_created == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           token: ${{ steps.app-token.outputs.token }}
           ref: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
 
-      # Pinned to the uv the Dockerfile installs with. A newer uv also rewrites the
-      # lockfile's `revision` header (3 -> 5 on uv 0.13), which this check rightly
-      # refuses, and which the image's uv may not read. Bump both together.
+      # Pinned to the uv the Dockerfile installs with. A newer uv can also rewrite the
+      # lockfile's `revision` header (uv 0.13 took it from 3 to 5), which this check
+      # rightly refuses, and which the image's uv may not read. Bump both together,
+      # and regenerate uv.lock with that same version.
       - name: Set up uv
         if: steps.release.outputs.prs_created == 'true'
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: "0.11.x"
+          version: "0.14.x"
           enable-cache: true
 
       - name: Sync uv.lock version pin in the release PR
