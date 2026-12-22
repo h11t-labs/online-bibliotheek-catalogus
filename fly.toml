@@ -36,6 +36,7 @@ swap_size_mb = 1024
   # resumable, zero-downtime); afterwards only new titles are fetched. Set to "0" to
   # pause it.
   OBC_ENRICH = "1"
+  OBC_COVERS = "1"
   # Daily refresh is driven by a Fly scheduled (cron) machine that POSTs to
   # /admin/refresh; the work runs in-process here (normalize streams at ~190MB, so
   # the 512MB VM below is fine). Set the shared secret with:

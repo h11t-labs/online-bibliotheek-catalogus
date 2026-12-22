@@ -14,6 +14,8 @@ import sqlite3
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime
+from typing import TypedDict
 
 from ..log import logger
 
@@ -24,6 +26,14 @@ from ..log import logger
 _OBC = ["obc"]
 
 _lock = threading.Lock()  # ensures only one refresh runs at a time
+
+
+class RefreshOutcome(TypedDict):
+    finished_at: str
+    failed: list[str]
+
+
+last_refresh: RefreshOutcome | None = None
 
 
 def _seeded() -> bool:
@@ -79,13 +89,8 @@ def _walk_due() -> bool:
     """True when the last listing walk over the whole catalog is older than
     ``OBC_WALK_EVERY_DAYS`` (default 14), or there has never been one.
 
-    Cover URLs are signed and leibniz stops serving them about two months after
-    signing (56 days still worked, 68 did not). ``--sync`` only reaches the
-    newest titles, so every other cover kept the signature of the walk that
-    first harvested it and went dark two months later, the bulk of the
-    catalog at once. Fourteen days leaves room for a few failed walks before
-    anything expires. A missing marker counts as due: that is how a volume
-    that predates the marker heals on its first refresh.
+    A complete walk can detect removals and refresh cover signatures. The
+    detail-based cover pass can refresh signatures if the walk is refused.
     """
     from ..scrape import WALK_MARKER
     days = float(os.environ.get("OBC_WALK_EVERY_DAYS", "14"))
@@ -98,10 +103,8 @@ def _walk_due() -> bool:
 
 def _default_cmds() -> list[list[str]]:
     """The refresh pipeline: harvest (full on an empty volume, else incremental),
-    optionally fill in detail-only fields, refresh the recency ranking + curated
-    lists, then a single normalize that reflects it all. The detail pass is gated
-    by ``OBC_ENRICH=1`` because on a fresh volume it fetches every detail page,
-    one request per title.
+    optionally fill in detail-only fields and refresh expiring covers, refresh
+    the recency ranking and curated lists, then normalize.
 
     E-reader/genre facets ride the incremental path via ``--details`` (new titles'
     detail pages carry both), so they no longer need a periodic full re-enumeration.
@@ -128,17 +131,29 @@ def _default_cmds() -> list[list[str]]:
         cmds.append(["scrape", "--details"])
     if seeded:  # --full already ranks recency; the incremental path must refresh it
         cmds.append(["scrape", "--recent"])
+    if seeded and os.environ.get("OBC_COVERS") == "1":
+        cmds.append(["scrape", "--covers"])
     cmds += [["lists", "update"], ["normalize"]]
     return cmds
 
 
 def _run(cmds: list[list[str]]) -> None:
+    global last_refresh
+    failed: list[str] = []
     for cmd in cmds:
-        logger.info(f"[refresh] running: {' '.join(cmd)}")
+        command = " ".join(cmd)
+        logger.info(f"[refresh] gestart: {command}")
         try:
             subprocess.run(_OBC + cmd, check=True)
         except (subprocess.CalledProcessError, OSError) as e:
-            logger.warning(f"[refresh] {' '.join(cmd)} failed: {e}")
+            failed.append(command)
+            logger.warning(f"[refresh] {command} mislukt: {e}")
+    last_refresh = {
+        "finished_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "failed": failed,
+    }
+    if failed:
+        logger.error(f"[refresh] mislukte opdrachten: {', '.join(failed)}")
 
 
 def _run_locked(cmds: list[list[str]]) -> None:

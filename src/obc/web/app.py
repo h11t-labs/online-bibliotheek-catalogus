@@ -22,6 +22,7 @@ import datetime
 import os
 import re
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlencode
@@ -54,11 +55,29 @@ _STATIC = Path(__file__).parent / "static"
 # --------------------------------------------------------------------------- #
 # Jinja helpers (presentation)
 # --------------------------------------------------------------------------- #
+# Leibniz answers 410 once a cover signature is about two months old (measured:
+# 56 days still worked, 66 did not).
+_LEIBNIZ = "https://leibniz.zbkb.nl/"
+_COVER_MAX_AGE_S = 56 * 86400
+_DTS_RE = re.compile(r"[?&]dts=(\d+)")
+
+
+def _cover_expired(url: str) -> bool:
+    """Whether leibniz will refuse this cover URL, because its signature is too old
+    or absent, so the page can show an empty cover instead of a broken image."""
+    if not url.startswith(_LEIBNIZ):
+        return False
+    if not re.search(r"[?&]sig=[^&]", url):
+        return True
+    m = _DTS_RE.search(url)
+    return bool(m) and time.time() - int(m.group(1)) / 1000 > _COVER_MAX_AGE_S
+
+
 def _coverw(url: str | None, width: int = 400) -> str:
-    """Request a larger cover size. The leibniz signature stays valid when only
-    the width changes, but not forever: it expires about two months after its
-    ``dts``, which is why the refresh re-walks the catalog (scheduler._walk_due)."""
-    if not url:
+    """Request a larger cover size, or "" when there is no cover to show. The
+    leibniz signature stays valid when only the width changes, but not forever
+    (see :func:`_cover_expired`), which is why the refresh keeps re-signing."""
+    if not url or _cover_expired(url):
         return ""
     if "width=" in url:
         return re.sub(r"width=\d+", f"width={width}", url)
@@ -72,7 +91,7 @@ def _cover_srcset(url: str | None, widths: list[int]) -> str:
     the 400px every grid card used to request. Empty for anything else (a list
     provider's CDN ignores ``width=``, so its variants would be one image
     downloaded under several URLs)."""
-    if not url or "leibniz.zbkb.nl" not in url:
+    if not url or not url.startswith(_LEIBNIZ) or _cover_expired(url):
         return ""
     return ", ".join(f"{_coverw(url, w)} {w}w" for w in widths)
 
@@ -554,7 +573,8 @@ async def _route_not_found(request: Request, exc):
 @app.get("/healthz", include_in_schema=False)
 def healthz():
     """Liveness probe — independent of the catalog DB (used by the host's health check)."""
-    return {"status": "ok"}
+    from . import scheduler
+    return {"status": "ok", "refresh": scheduler.last_refresh}
 
 
 _REFRESH_TOKEN = os.environ.get("OBC_REFRESH_TOKEN", "")

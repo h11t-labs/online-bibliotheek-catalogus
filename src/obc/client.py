@@ -4,8 +4,8 @@ Provides a rate-limited, retrying fetcher plus :func:`fetch_detail`, which
 downloads and parses a ``/catalogus/{ppn}/{slug}`` page into a record dict.
 
 Etiquette (personal-use scrape): a descriptive User-Agent, ~1 request/second by
-default, exponential backoff on 429/5xx, and on-disk HTML caching so re-runs do
-not re-hit the server.
+default, exponential backoff on server errors, and on-disk HTML caching so
+re-runs do not re-hit the server.
 
 :func:`get_listing_html` fetches the faceted browse/result pages used by
 :mod:`obc.scrape` for full-catalog enumeration.
@@ -13,12 +13,14 @@ not re-hit the server.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from urllib.parse import urlencode
 
 import httpx
 from tenacity import (
+    RetryCallState,
     retry,
     retry_if_exception_type,
     stop_after_attempt,
@@ -37,6 +39,27 @@ BROWSE_BASE = "https://www.onlinebibliotheek.nl/zoekresultaten.catalogus"
 BASE = "https://www.onlinebibliotheek.nl"
 
 
+class Blocked(Exception):
+    """The site refused a request."""
+
+    def __init__(self, response: httpx.Response):
+        super().__init__(f"HTTP {response.status_code} ({response.request.url})")
+
+
+class _RetryLater(Blocked):
+    def __init__(self, response: httpx.Response, delay: float):
+        super().__init__(response)
+        self.delay = delay
+
+
+_backoff = wait_exponential(multiplier=2, min=2, max=60)
+
+
+def _retry_wait(state: RetryCallState) -> float:
+    error = state.outcome.exception() if state.outcome else None
+    return error.delay if isinstance(error, _RetryLater) else _backoff(state)
+
+
 class RateLimiter:
     """Simple thread-safe minimum-interval limiter."""
 
@@ -51,7 +74,7 @@ class RateLimiter:
             sleep = self._next - now
             if sleep > 0:
                 time.sleep(sleep)
-            self._next = max(now, self._next) + self._min_interval
+            self._next = max(time.monotonic(), self._next) + self._min_interval
 
 
 class Client:
@@ -66,6 +89,7 @@ class Client:
                      "Accept": "text/html,application/json,*/*",
                      "Accept-Language": "nl,en;q=0.8"},
             timeout=timeout, follow_redirects=True, transport=transport,
+            event_hooks={"request": [self._limit_request]},
         )
         if cache:
             HTML_CACHE.mkdir(parents=True, exist_ok=True)
@@ -76,16 +100,28 @@ class Client:
     def __enter__(self): return self
     def __exit__(self, *a): self.close()
 
+    def _limit_request(self, request: httpx.Request) -> None:
+        self.limiter.wait()
+
     @retry(
-        retry=retry_if_exception_type((httpx.TransportError, httpx.HTTPStatusError)),
-        wait=wait_exponential(multiplier=2, min=2, max=60),
+        retry=retry_if_exception_type(
+            (httpx.TransportError, httpx.HTTPStatusError, _RetryLater)),
+        wait=_retry_wait,
         stop=stop_after_attempt(5),
         reraise=True,
     )
     def _get(self, url: str) -> httpx.Response:
-        self.limiter.wait()
         r = self._http.get(url)
-        if r.status_code == 429 or r.status_code >= 500:
+        if r.status_code == 429:
+            retry_after = r.headers.get("Retry-After", "").strip()
+            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", retry_after):
+                delay = float(retry_after)
+                if delay <= 120:
+                    raise _RetryLater(r, delay)
+            raise Blocked(r)
+        if r.status_code == 403:
+            raise Blocked(r)
+        if r.status_code >= 500:
             r.raise_for_status()
         return r
 

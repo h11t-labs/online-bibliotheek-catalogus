@@ -56,7 +56,8 @@ uv run obc serve              # http://127.0.0.1:8000
 
 # keep it fresh without re-downloading everything
 uv run obc scrape --sync      # daily: new/changed titles (newest-by-license first)
-uv run obc scrape --browse    # the --full listing walk alone: re-signs every cover
+uv run obc scrape --browse    # full listing walk for removals and cover signatures
+uv run obc scrape --covers    # refresh expiring covers via detail pages, at most 1 req/s
 
 # optional / periodic
 uv run obc scrape --genres    # tag books with genres via subject facets (slow, ~1h)
@@ -167,13 +168,27 @@ That check is skipped when the run resumed from an interrupted one or was
 narrowed with `--formats`, because neither has seen the whole catalog — and
 "absent from a partial scan" is not evidence that a title is gone.
 
-Cover URLs point at `leibniz.zbkb.nl` and are signed (`dts` + `sig`). The
-signature expires: leibniz answers `410 Signature no longer valid` somewhere
-between 56 and 68 days after `dts`. `--sync` never reaches the older titles, so
-the refresh swaps it for `--browse` (the listing walk without the side passes)
-whenever the last walk is older than `OBC_WALK_EVERY_DAYS` (default 14). Merges
-keep whichever cover was signed last, so a reparse cannot bring back the dated
-URL in a stored detail page.
+Cover signatures from `leibniz.zbkb.nl` expire 56–66 days after the timestamp
+in `dts`, after which the image requests return HTTP 410. A complete
+`--browse` walk can refresh all signatures and detect removals. The library
+has refused our listing requests since November 9, 2026. A scrape stops with
+a nonzero exit status on HTTP 403 or 429. A 429 with a numeric `Retry-After`
+of at most 120 seconds can be retried within the normal attempt limit.
+
+`--covers` uses the project's existing User-Agent to refresh signatures from
+detail pages at up to one request per second. It prioritizes live titles with
+missing signatures or signatures over 45 days old, in publication-year order
+with the newest first. If fewer titles are urgent, it fills a daily target of
+one forty-second of the live catalog, rounded up, with the oldest signatures
+over 14 days old. The pass keeps only newer signatures and waits 14 days
+before revisiting a title that yielded no newer cover. `--limit` can reduce
+the number of titles selected for one run.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OBC_COVERS` | Off | Set to `1` to run `--covers` during refreshes on seeded volumes |
+| `OBC_COVER_BUDGET` | `20000` | Maximum titles selected by `--covers` per run |
+| `OBC_WALK_EVERY_DAYS` | `14` | Days between complete listing walks |
 
 ## How it works
 

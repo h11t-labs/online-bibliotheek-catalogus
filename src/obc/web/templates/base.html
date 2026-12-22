@@ -290,6 +290,7 @@
     .ac-item img{width:54px;height:79px;object-fit:cover;border-radius:8px;flex:none;background:var(--line)}
     .ac-cover{position:relative;flex:none;line-height:0}
     .ac-cover img{box-shadow:var(--shadow)}
+    .ac-cover .no-cover{width:54px;height:79px;border-radius:8px;background:var(--line)}
     /* per-edition format icons on the RIGHT of a title suggestion: each opens that
        edition (the row itself opens the e-book). Fixed 2-column grid so the e-book
        icon and the audiobook icon each keep their own column and line up down the
@@ -334,6 +335,9 @@
     .book .cover{position:relative;aspect-ratio:2/3;border-radius:12px;overflow:hidden;
       background:linear-gradient(145deg,var(--line) 0,var(--bg-soft) 100%);
       box-shadow:var(--shadow)}
+    /* no cover to show: a quiet book glyph on the card's own gradient */
+    .no-cover{display:grid;place-items:center;width:100%;height:100%;color:var(--ink-soft);opacity:.45}
+    .no-cover svg{width:26%;aspect-ratio:1;height:auto}
     .book .cover img{width:100%;height:100%;object-fit:cover;transition:transform .4s ease}
     .book:hover .cover img{transform:scale(1.05)}
     .book .t{font-family:var(--serif);font-size:15.5px;line-height:1.25;
@@ -620,7 +624,9 @@
               : `<span class="ac-fmt-btn na ${audio?'audio':'ebook'}" title="Niet als ${audio?'luisterboek':'e-book'} beschikbaar">
                   <svg width="14" height="14"><use href="#ic-${audio?'audio':'book'}"/></svg></span>`; }).join('');
           html+=`<div class="ac-item" data-i="${items.length-1}">
-            <span class="ac-cover"><img loading="lazy" src="${esc(t.cover_url)}" alt=""></span>
+            <span class="ac-cover">${t.cover_url
+              ? `<img loading="lazy" src="${esc(t.cover_url)}" alt="">`
+              : '<span class="no-cover" aria-hidden="true"><svg><use href="#ic-book"/></svg></span>'}</span>
             <div class="ac-meta"><div class="t">${esc(t.title||'—')}</div>
             <div class="a">${esc(t.author||'')}</div></div>
             <div class="ac-fmts">${fmts}</div></div>`; });

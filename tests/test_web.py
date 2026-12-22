@@ -4,6 +4,7 @@ The pages a reader sees. Crawler-facing behaviour lives in test_seo.py, the
 derived indexes behind the hubs in test_indexes.py."""
 
 import re
+import time
 
 from helpers import jsonld
 
@@ -288,10 +289,19 @@ def test_lists_pages(client):
     assert client.get("/lijst/zzznope").status_code == 404
 
 
-def test_stats_health_static(client):
+def test_stats_health_static(client, monkeypatch):
+    from obc.web import scheduler
+
+    monkeypatch.setattr(scheduler, "last_refresh", None)
     assert client.get("/statistieken").status_code == 200
     assert client.get("/favicon.svg").status_code == 200
-    assert client.get("/healthz").json() == {"status": "ok"}
+    assert client.get("/healthz").json() == {"status": "ok", "refresh": None}
+
+    outcome = {"finished_at": "2026-12-22T10:00:00+00:00", "failed": ["scrape --browse"]}
+    monkeypatch.setattr(scheduler, "last_refresh", outcome)
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "refresh": outcome}
 
 
 def test_about_page(client):
@@ -690,3 +700,43 @@ def test_srcset_only_for_leibniz_covers():
     assert _cover_srcset(LEIBNIZ, [200, 400]) == (
         "https://leibniz.zbkb.nl/assets/id/PPN:001?sig=x&width=200 200w, "
         "https://leibniz.zbkb.nl/assets/id/PPN:001?sig=x&width=400 400w")
+
+
+def _signed_cover(age_days: float) -> str:
+    dts = int((time.time() - age_days * 86400) * 1000)
+    return f"https://leibniz.zbkb.nl/assets/id/PPN:001?dts={dts}&sig=x&width=320"
+
+
+def test_an_expired_cover_renders_as_an_empty_cover():
+    # leibniz answers 410 on these, which filled every card with a broken image
+    from obc.web.app import _cover_srcset, _coverw, _templates
+
+    fresh, expired = _signed_cover(40), _signed_cover(66)
+    assert _coverw(fresh, 200).endswith("width=200")
+    assert _coverw(expired) == "" and _cover_srcset(expired, [200, 400]) == ""
+
+    t = _templates.env.from_string(
+        '{% from "_macros.html" import grid_cover %}{{ grid_cover(u) }}')
+    assert "<img" in t.render(u=fresh) and "no-cover" not in t.render(u=fresh)
+    unsigned = "https://leibniz.zbkb.nl/assets/id/PPN:001?width=320"
+    for url in (expired, unsigned, unsigned + "&sig=", None):
+        html = t.render(u=url)
+        assert "<img" not in html and 'class="no-cover"' in html
+
+
+def test_only_leibniz_covers_expire():
+    from obc.web.app import _coverw
+
+    url = "https://cdn.test/leibniz.zbkb.nl/cover.jpg?dts=1"
+    assert _coverw(url, 200) == url + "&width=200"
+
+
+def test_list_rows_show_no_refused_covers():
+    from obc.web.app import _templates
+
+    source = _templates.env.loader.get_source(_templates.env, "list_detail.html")[0]
+    rows = source[source.index('<div class="booklist">'):source.rindex("{% endblock %}")]
+    t = _templates.env.from_string('{% from "_macros.html" import no_cover %}' + rows)
+    items = [{"title": "A", "position": 1, "cover_url": _signed_cover(age)} for age in (1, 66)]
+    html = t.render(items=items)
+    assert html.count("<img") == 1 and html.count('class="no-cover"') == 1

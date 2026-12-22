@@ -10,7 +10,7 @@ Two enumeration modes:
   recursively split it by language → category → audience until each piece fits.
   Records are de-duplicated by PPN and the work is resumable per (format, year).
   ``--browse`` is the same walk without the e-reader/genre/recency passes; the
-  refresh runs it periodically because it is what re-signs every cover URL.
+  refresh runs it periodically to detect removals and re-sign covers.
 
 * ``--from-file PATH`` — fetch + parse individual detail pages from a list of
   catalog URLs / ``ppn,slug`` lines / JSON.
@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 import time
 from collections.abc import Iterable, Iterator
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from typing import NamedTuple
@@ -37,12 +39,13 @@ from typing import NamedTuple
 import httpx
 
 from . import raw
-from .client import Client
+from .client import Blocked, Client
 
 # Data paths live in obc.config; imported (and rebindable) at module level so
 # `scrape.RAW_DB` etc. stay monkeypatchable by tests and the scheduler.
 from .config import (
     CHECKPOINT,
+    DEFAULT_COVER_BUDGET,
     EREADER_FILE,
     GENRES_FILE,
     RAW_DB,
@@ -299,12 +302,10 @@ def browse_all(client: Client, formats: Iterable[str], seen: set[str],
 
 
 def _paginate_flat(client: Client, params: dict[str, str], on_record,
-                   max_page: int = PAGE_CAP) -> None:
+                   max_page: int = PAGE_CAP) -> bool:
     """Page straight through a query (no dedup/splitting), cap at the 10k limit.
 
-    A failing page costs this facet's tail, not the run: the genre and recency
-    passes are enrichment, and taking the whole ``--full`` down with them threw
-    away hours of enumeration that had already reached the store.
+    Returns whether the walk reached the end of the results or the page limit.
     """
     page = 1
     while page <= max_page:
@@ -312,7 +313,7 @@ def _paginate_flat(client: Client, params: dict[str, str], on_record,
             recs, _ = parse_listing(client.get_listing_html(params, page))
         except (httpx.HTTPError, NotAResultsPage) as e:
             logger.error(f"platte walk gestopt op pagina {page} voor {params}: {e}")
-            return
+            return False
         if not recs:
             break
         for r in recs:
@@ -321,6 +322,7 @@ def _paginate_flat(client: Client, params: dict[str, str], on_record,
     if page > max_page:  # ran into the cap, not out of results
         logger.warning(f"platte walk kapt af op pagina {max_page} voor {params} "
                        "— de staart voorbij 10k ontbreekt")
+    return True
 
 
 def collect_genres(client: Client) -> dict[str, list[str]]:
@@ -328,6 +330,7 @@ def collect_genres(client: Client) -> dict[str, list[str]]:
     no detail-page fetching. Split by language so the dominant Dutch subjects
     mostly stay under the 10k cap. Writes ppn -> [genre names] to GENRES_FILE."""
     ppn_genres: dict[str, set] = {}
+    complete = True
     for fmt in FORMATS:
         for doel, table, param in (("volwassenen", GENRES_VW, "onderwerpVolwassenen"),
                                    ("jeugd", GENRES_JD, "onderwerpJeugd")):
@@ -336,14 +339,16 @@ def collect_genres(client: Client) -> dict[str, list[str]]:
                 for taal in LANGS:
                     base = {"q": "*", "type": FORMATS[fmt], "doelgroep": doel,
                             "taal": taal, param: code, "sorteer": "titel"}
-                    _paginate_flat(client, base,
-                                   lambda r, nm=name: ppn_genres.setdefault(
-                                       r["ppn"], set()).add(nm))
+                    if not _paginate_flat(client, base,
+                                          lambda r, nm=name: ppn_genres.setdefault(
+                                              r["ppn"], set()).add(nm)):
+                        complete = False
                 logger.info(f"  {fmt}/{doel}/{name}: +{len(ppn_genres)-before} "
                       f"(total {len(ppn_genres)})")
     out = {ppn: sorted(g) for ppn, g in ppn_genres.items()}
-    write_json(GENRES_FILE, out)
-    logger.info(f"Tagged {len(out)} books with genres")
+    if complete and out:
+        write_json(GENRES_FILE, out)
+        logger.info(f"Genres bijgewerkt voor {len(out)} titels")
     return out
 
 
@@ -357,9 +362,8 @@ def collect_recent(client: Client, max_page: int = 250) -> dict[str, int]:
             recs, _ = parse_listing(client.get_listing_html(
                 {"q": "*", "sorteer": "licentie_datum"}, page))
         except (httpx.HTTPError, NotAResultsPage) as e:
-            # keep the ranking built so far rather than losing the whole run
             logger.error(f"recency-walk gestopt op pagina {page}: {e}")
-            break
+            return rank
         if not recs:
             break
         for r in recs:
@@ -367,8 +371,9 @@ def collect_recent(client: Client, max_page: int = 250) -> dict[str, int]:
                 rank[r["ppn"]] = n
                 n += 1
         page += 1
-    write_json(RECENT_FILE, rank)
-    logger.info(f"Recency-ranked {len(rank)} recently added titles")
+    if rank:
+        write_json(RECENT_FILE, rank)
+        logger.info(f"Volgorde bijgewerkt voor {len(rank)} recent toegevoegde titels")
     return rank
 
 
@@ -490,43 +495,114 @@ def details(rate: float, limit=None) -> None:
     nowhere else — and now the page itself is kept, so this is the last time any
     of it has to come off the network.
     """
-    store = _store()
-    todo = raw.without_detail(store)
-    logger.info(f"Fetching detail pages for {len(todo)} record(s)")
-    n = 0
-    # cache=False switches off the loose per-file HTML cache: the store holds the
-    # same bytes compressed, in one file, and is not wiped by every normalize.
-    with Client(per_second=rate, cache=False) as client:
-        for rec in todo:
-            # Fetched and parsed in two steps, unlike client.fetch_detail, so the
-            # page can be kept: parsing is what we happen to want from it today,
-            # and re-deriving that later must not cost another 69k requests.
-            html = client.get_detail_html(rec["ppn"], rec["slug"])
-            if not html:
-                continue
-            detail = parse_detail(html, ppn=rec["ppn"])
-            if not detail:
-                # A soft-200 ("titel niet gevonden", maintenance chrome) parsed
-                # to nothing. Storing it would stamp detail_at and this pass
-                # would never come back for the real page.
-                logger.warning(f"  {rec['ppn']}: pagina parset naar niets — "
-                               "niet opgeslagen")
-                continue
-            raw.put_detail(store, rec["ppn"], html)
-            merged = _merge(rec, detail)
-            # _merge keeps only truthy values, so a detail ereader=0 (app-only)
-            # would be dropped — carry the flag through explicitly so app-only
-            # e-books aren't left blank.
-            if detail.get("ereader") is not None:
-                merged["ereader"] = detail["ereader"]
-            raw.put(store, merged)
-            n += 1
-            if n % 50 == 0:
-                logger.info(f"  …{n} fetched")
-            if limit and n >= limit:
-                break
-    logger.info(f"Fetched {n} detail page(s); {raw.detail_count(store)} stored")
-    store.close()
+    with closing(_store()) as store:
+        todo = raw.without_detail(store)
+        logger.info(f"Fetching detail pages for {len(todo)} record(s)")
+        n = 0
+        # cache=False switches off the loose per-file HTML cache: the store holds the
+        # same bytes compressed, in one file, and is not wiped by every normalize.
+        with Client(per_second=rate, cache=False) as client:
+            for rec in todo:
+                # Fetched and parsed in two steps, unlike client.fetch_detail, so the
+                # page can be kept: parsing is what we happen to want from it today,
+                # and re-deriving that later must not cost another 69k requests.
+                html = client.get_detail_html(rec["ppn"], rec["slug"])
+                if not html:
+                    continue
+                detail = parse_detail(html, ppn=rec["ppn"])
+                if not detail:
+                    # A soft-200 ("titel niet gevonden", maintenance chrome) parsed
+                    # to nothing. Storing it would stamp detail_at and this pass
+                    # would never come back for the real page.
+                    logger.warning(f"  {rec['ppn']}: pagina parset naar niets — "
+                                   "niet opgeslagen")
+                    continue
+                raw.put_detail(store, rec["ppn"], html)
+                merged = _merge(rec, detail)
+                # _merge keeps only truthy values, so a detail ereader=0 (app-only)
+                # would be dropped — carry the flag through explicitly so app-only
+                # e-books aren't left blank.
+                if detail.get("ereader") is not None:
+                    merged["ereader"] = detail["ereader"]
+                raw.put(store, merged)
+                n += 1
+                if n % 50 == 0:
+                    logger.info(f"  …{n} fetched")
+                if limit and n >= limit:
+                    break
+        logger.info(f"Fetched {n} detail page(s); {raw.detail_count(store)} stored")
+
+
+# Consecutive pages without any cover after which the cover pass gives up.
+MAX_BARREN_COVERS = 50
+
+
+def covers(rate: float, limit: int | None = None) -> int:
+    """Refresh signed covers from detail pages without keeping the HTML."""
+    budget = int(os.environ.get("OBC_COVER_BUDGET", DEFAULT_COVER_BUDGET))
+    if limit is not None:
+        budget = min(budget, limit)
+    if budget <= 0:
+        return 0
+
+    now = time.time()
+    retry_before = now - 14 * 86400
+    urgent_before = (now - 45 * 86400) * 1000
+    with closing(_store()) as store:
+        daily_target = math.ceil(raw.live_count(store) / 42)
+        urgent: list[tuple[int, str, str]] = []
+        top_up: list[tuple[int, str, str]] = []
+        for row in raw.cover_candidates(store, retry_before):
+            signed = _signed_at(row["cover_url"])
+            if not signed or signed < urgent_before:
+                # "Nieuwste eerst" orders by publication year.
+                urgent.append((-(row["year"] or 0), row["ppn"], row["slug"]))
+            elif signed < retry_before * 1000:
+                top_up.append((signed, row["ppn"], row["slug"]))
+        urgent.sort()
+        top_up.sort()
+        todo = urgent[:budget]
+        todo += top_up[:max(0, min(daily_target, budget) - len(todo))]
+
+        logger.info(f"Covers: {len(todo)} titels geselecteerd")
+        if not todo:
+            return 0
+        failures = barren = refreshed = 0
+        with Client(per_second=min(rate, 1.0) if rate > 0 else 1.0, cache=False) as client:
+            for n, (_, ppn, slug) in enumerate(todo, 1):
+                try:
+                    cover = (client.fetch_detail(ppn, slug) or {}).get("cover_url")
+                except (httpx.TransportError, httpx.HTTPStatusError) as e:
+                    failures += 1
+                    logger.warning(f"  {ppn}: cover ophalen mislukt ({e})")
+                else:
+                    failures = 0
+                    barren = 0 if cover else barren + 1
+                    # Take the write lock only after the request so another
+                    # writer cannot change the record between get and put.
+                    with store:
+                        store.execute("BEGIN IMMEDIATE")
+                        current = raw.get(store, ppn)
+                        if current and not current.get("removed_at") and current.get("slug") == slug:
+                            if _signed_at(cover) > _signed_at(current.get("cover_url")):
+                                raw.put(store, _merge(current, {"cover_url": cover}))
+                                refreshed += 1
+                            else:
+                                raw.note_cover_attempt(store, ppn, time.time())
+                if n % 500 == 0:
+                    logger.info(f"Covers: {n}/{len(todo)} opgehaald, {refreshed} vernieuwd")
+                if failures >= 10:
+                    logger.error("Covers: gestopt na 10 opeenvolgende ophaalfouten")
+                    return 1
+                if barren >= MAX_BARREN_COVERS:
+                    # Only about 1 in 1000 titles has no cover, so a run like this
+                    # is a maintenance page or a redesign. Going on would put the
+                    # whole budget on hold for 14 days.
+                    logger.error(f"Covers: gestopt, {barren} pagina's op rij "
+                                 "zonder cover")
+                    return 1
+    logger.info(f"Covers: {refreshed} vernieuwd")
+    return 0
 
 
 def reparse() -> int:
@@ -561,23 +637,22 @@ def reparse() -> int:
 
 
 def harvest_details(pairs: Iterable[tuple[str, str]], rate: float, limit):
-    store = _store()
-    n = 0
-    with Client(per_second=rate) as client:
-        for ppn, slug in pairs:
-            html = client.get_detail_html(ppn, slug)
-            if not html:
-                continue
-            rec = parse_detail(html, ppn=ppn)
-            if rec:
-                raw.put(store, rec)
-                raw.put_detail(store, ppn, html)
-                n += 1
-                if n % 50 == 0:
-                    logger.info(f"  …{n} detail records")
-            if limit and n >= limit:
-                break
-    store.close()
+    with closing(_store()) as store:
+        n = 0
+        with Client(per_second=rate) as client:
+            for ppn, slug in pairs:
+                html = client.get_detail_html(ppn, slug)
+                if not html:
+                    continue
+                rec = parse_detail(html, ppn=ppn)
+                if rec:
+                    raw.put(store, rec)
+                    raw.put_detail(store, ppn, html)
+                    n += 1
+                    if n % 50 == 0:
+                        logger.info(f"  …{n} detail records")
+                if limit and n >= limit:
+                    break
     logger.info(f"Harvested {n} detail record(s) into the store")
 
 
@@ -594,34 +669,33 @@ def _sig(rec: dict) -> tuple:
 def sync(rate: float, max_pages: int = 300, streak_stop: int = 120) -> None:
     """Pick up new / changed titles cheaply by paging newest-by-license first
     and stopping once we hit a long run of already-known unchanged records."""
-    store = _store()
-    new = updated = streak = 0
-    with Client(per_second=rate) as client:
-        page = 1
-        while page <= max_pages and streak < streak_stop:
-            recs, _ = parse_listing(client.get_listing_html(
-                {"q": "*", "sorteer": "licentie_datum"}, page))
-            if not recs:
-                break
-            for r in recs:
-                old = raw.get(store, r["ppn"])
-                if old is not None:
-                    merged = _merge(old, r)
-                    # A removed-marked title showing up in a listing is news even
-                    # when its fields didn't change: it came back. Counting it in
-                    # the unchanged streak would treat the ghost as evidence to
-                    # stop looking; put(live=True) clears the stamp instead.
-                    if _sig(old) == _sig(merged) and not old.get("removed_at"):
-                        streak += 1
-                        continue
-                    raw.put(store, merged, live=True)
-                    updated += 1
-                else:
-                    raw.put(store, r, live=True)
-                    new += 1
-                streak = 0
-            page += 1
-    store.close()
+    with closing(_store()) as store:
+        new = updated = streak = 0
+        with Client(per_second=rate) as client:
+            page = 1
+            while page <= max_pages and streak < streak_stop:
+                recs, _ = parse_listing(client.get_listing_html(
+                    {"q": "*", "sorteer": "licentie_datum"}, page))
+                if not recs:
+                    break
+                for r in recs:
+                    old = raw.get(store, r["ppn"])
+                    if old is not None:
+                        merged = _merge(old, r)
+                        # A removed-marked title showing up in a listing is news even
+                        # when its fields didn't change: it came back. Counting it in
+                        # the unchanged streak would treat the ghost as evidence to
+                        # stop looking; put(live=True) clears the stamp instead.
+                        if _sig(old) == _sig(merged) and not old.get("removed_at"):
+                            streak += 1
+                            continue
+                        raw.put(store, merged, live=True)
+                        updated += 1
+                    else:
+                        raw.put(store, r, live=True)
+                        new += 1
+                    streak = 0
+                page += 1
     logger.info(f"sync: +{new} new, {updated} updated (scanned {page - 1} pages)")
 
 
@@ -685,10 +759,13 @@ def main(argv: list[str] | None = None) -> int:
                      help="fetch the detail page for every record still missing "
                           "something it provides (ISBN, genres, narrator, "
                           "e-reader flag, cross-links)")
+    src.add_argument("--covers", action="store_true",
+                     help="refresh expiring cover URLs via detail pages (at most 1 req/s)")
     p.add_argument("--formats", default="ebook,audiobook",
                    help="comma list: ebook,audiobook")
     p.add_argument("--rate", type=float, default=3.0, help="requests/second")
-    p.add_argument("--limit", type=int, default=None, help="(file mode) max records")
+    p.add_argument("--limit", type=int, default=None,
+                   help="maximum records for --from-file, --details or --covers")
     args = p.parse_args(argv)
     names = [f.strip() for f in args.formats.split(",") if f.strip()]
     unknown = [n for n in names if n not in FORMATS]
@@ -698,23 +775,29 @@ def main(argv: list[str] | None = None) -> int:
                 f"(kies uit: {', '.join(FORMATS)})")
     formats = names
 
-    if args.from_file:
-        harvest_details(enumerate_from_file(args.from_file), args.rate, args.limit)
-    elif args.details:
-        details(args.rate, args.limit)
-    elif args.ereader:
-        with Client(per_second=args.rate) as client:
-            collect_ereader(client)
-    elif args.genres:
-        with Client(per_second=args.rate) as client:
-            collect_genres(client)
-    elif args.recent:
-        with Client(per_second=args.rate) as client:
-            collect_recent(client)
-    elif args.sync:
-        sync(args.rate)
-    else:  # --full (default) or --browse
-        walk(formats, args.rate, side_passes=not args.browse)
+    try:
+        if args.from_file:
+            harvest_details(enumerate_from_file(args.from_file), args.rate, args.limit)
+        elif args.details:
+            details(args.rate, args.limit)
+        elif args.covers:
+            return covers(args.rate, args.limit)
+        elif args.ereader:
+            with Client(per_second=args.rate) as client:
+                collect_ereader(client)
+        elif args.genres:
+            with Client(per_second=args.rate) as client:
+                collect_genres(client)
+        elif args.recent:
+            with Client(per_second=args.rate) as client:
+                collect_recent(client)
+        elif args.sync:
+            sync(args.rate)
+        else:  # --full (default) or --browse
+            walk(formats, args.rate, side_passes=not args.browse)
+    except Blocked as e:
+        logger.error(f"Scrape gestopt: de bibliotheek weigert het verzoek ({e})")
+        return 1
     return 0
 
 
@@ -735,8 +818,7 @@ def _all_cells_walked() -> bool:
 def walk(formats: list[str], rate: float, *, side_passes: bool = True) -> None:
     """Walk every listing, merge each row into the store, then conclude removals.
 
-    This is the only pass that reaches every title, which makes it the only one
-    that re-signs every cover URL (they expire, see :func:`_merge`). ``--full``
+    A complete walk also re-signs every cover URL (see :func:`_merge`). ``--full``
     adds the e-reader, genre and recency passes; ``--browse`` (``side_passes``
     off) is the walk alone, which is what the refresh schedules.
     """
@@ -746,24 +828,23 @@ def walk(formats: list[str], rate: float, *, side_passes: bool = True) -> None:
     # construction and a separate --reconcile pass had to re-walk the whole
     # catalog to answer the same question.
     seen: set[str] = set()
-    store = _store()
-    logger.info(f"Full enumeration of {formats}")
+    with closing(_store()) as store:
+        logger.info(f"Full enumeration of {formats}")
 
-    def on_record(rec: dict) -> None:
-        # merge, never overwrite: a browse row carries the listing fields only,
-        # and writing it over a record would drop the ISBN, genres and
-        # cross-links its detail page put there. live=True: a listing row is
-        # proof the catalog carries the title, which un-marks a removal.
-        old = raw.get(store, rec["ppn"])
-        raw.put(store, _merge(old, rec) if old else rec, live=True)
+        def on_record(rec: dict) -> None:
+            # merge, never overwrite: a browse row carries the listing fields only,
+            # and writing it over a record would drop the ISBN, genres and
+            # cross-links its detail page put there. live=True: a listing row is
+            # proof the catalog carries the title, which un-marks a removal.
+            old = raw.get(store, rec["ppn"])
+            raw.put(store, _merge(old, rec) if old else rec, live=True)
 
-    with Client(per_second=rate) as client:
-        res = browse_all(client, formats, seen, on_record)
-        if side_passes:
-            collect_ereader(client)
-            collect_genres(client)
-            collect_recent(client)
-    store.close()
+        with Client(per_second=rate) as client:
+            res = browse_all(client, formats, seen, on_record)
+            if side_passes:
+                collect_ereader(client)
+                collect_genres(client)
+                collect_recent(client)
     whole = set(formats) == set(FORMATS)
     # Ways this run's `seen` can fail to be (provably) the whole catalog,
     # each of which would mark good records removed: a resumed run skipped

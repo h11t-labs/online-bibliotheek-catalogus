@@ -38,7 +38,7 @@ def records() -> list[dict]:
          "publisher": "Querido, Amsterdam", "year": 2020, "isbn": "9789021400001",
          "subjects": ["Literatuur & Romans"], "ereader": 1,
          "summary": "Een verhaal over España en ontdekking.",
-         "cover_url": "https://leibniz.zbkb.nl/assets/id/PPN:001?width=320"},
+         "cover_url": "https://leibniz.zbkb.nl/assets/id/PPN:001?sig=x&width=320"},
         {"ppn": "002",
          "url": "https://www.onlinebibliotheek.nl/catalogus/002/de-ontdekking-luisterboek",
          "title": "De Ontdekking", "author": "Anna Vrij",
