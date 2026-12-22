@@ -718,7 +718,8 @@ def test_an_expired_cover_renders_as_an_empty_cover():
     t = _templates.env.from_string(
         '{% from "_macros.html" import grid_cover %}{{ grid_cover(u) }}')
     assert "<img" in t.render(u=fresh) and "no-cover" not in t.render(u=fresh)
-    for url in (expired, None):
+    unsigned = "https://leibniz.zbkb.nl/assets/id/PPN:001?width=320"
+    for url in (expired, unsigned, None):
         html = t.render(u=url)
         assert "<img" not in html and 'class="no-cover"' in html
 
@@ -726,4 +727,16 @@ def test_an_expired_cover_renders_as_an_empty_cover():
 def test_only_leibniz_covers_expire():
     from obc.web.app import _coverw
 
-    assert _coverw("https://static01.nyt.com/cover.jpg?dts=1", 200)
+    url = "https://cdn.test/leibniz.zbkb.nl/cover.jpg?dts=1"
+    assert _coverw(url, 200) == url + "&width=200"
+
+
+def test_list_rows_show_no_refused_covers():
+    from obc.web.app import _templates
+
+    source = _templates.env.loader.get_source(_templates.env, "list_detail.html")[0]
+    rows = source[source.index('<div class="booklist">'):source.rindex("{% endblock %}")]
+    t = _templates.env.from_string('{% from "_macros.html" import no_cover %}' + rows)
+    items = [{"title": "A", "position": 1, "cover_url": _signed_cover(age)} for age in (1, 66)]
+    html = t.render(items=items)
+    assert html.count("<img") == 1 and html.count('class="no-cover"') == 1

@@ -533,7 +533,7 @@ def details(rate: float, limit=None) -> None:
         logger.info(f"Fetched {n} detail page(s); {raw.detail_count(store)} stored")
 
 
-# Consecutive pages without a newer cover after which the cover pass gives up.
+# Consecutive pages without any cover after which the cover pass gives up.
 MAX_BARREN_COVERS = 50
 
 
@@ -577,7 +577,7 @@ def covers(rate: float, limit: int | None = None) -> int:
                     logger.warning(f"  {ppn}: cover ophalen mislukt ({e})")
                 else:
                     failures = 0
-                    barren += 1
+                    barren = 0 if cover else barren + 1
                     # Take the write lock only after the request so another
                     # writer cannot change the record between get and put.
                     with store:
@@ -587,7 +587,6 @@ def covers(rate: float, limit: int | None = None) -> int:
                             if _signed_at(cover) > _signed_at(current.get("cover_url")):
                                 raw.put(store, _merge(current, {"cover_url": cover}))
                                 refreshed += 1
-                                barren = 0
                             else:
                                 raw.note_cover_attempt(store, ppn, time.time())
                 if n % 500 == 0:
@@ -600,7 +599,7 @@ def covers(rate: float, limit: int | None = None) -> int:
                     # is a maintenance page or a redesign. Going on would put the
                     # whole budget on hold for 14 days.
                     logger.error(f"Covers: gestopt, {barren} pagina's op rij "
-                                 "zonder nieuwere cover")
+                                 "zonder cover")
                     return 1
     logger.info(f"Covers: {refreshed} vernieuwd")
     return 0

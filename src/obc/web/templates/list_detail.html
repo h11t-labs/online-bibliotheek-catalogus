@@ -67,7 +67,7 @@
     {% else %}
     <div class="row gone" title="Niet beschikbaar in de bibliotheek">
       <span class="badge-n empty">{{ label or '·' }}</span>
-      <span class="thumb">{% if it['cover_url'] %}<img loading="lazy" src="{{ it['cover_url'] }}" alt="">{% else %}{{ no_cover() }}{% endif %}</span>
+      <span class="thumb">{% if it['cover_url']|coverw %}<img loading="lazy" src="{{ it['cover_url'] }}" alt="">{% else %}{{ no_cover() }}{% endif %}</span>
       <span class="meta"><div class="t">{{ it['title'] or '—' }}</div><div class="a">{{ it['author'] or '' }}</div>{% if it['won'] == 1 %}<div class="a" style="color:var(--accent);font-weight:700">✓ Gewonnen</div>{% elif it['won'] == 0 %}<div class="a">Genomineerd</div>{% endif %}</span>
       <span class="right"><span class="pill out">niet in bibliotheek</span></span>
     </div>

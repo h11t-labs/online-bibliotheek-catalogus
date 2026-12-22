@@ -57,14 +57,19 @@ _STATIC = Path(__file__).parent / "static"
 # --------------------------------------------------------------------------- #
 # Leibniz answers 410 once a cover signature is about two months old (measured:
 # 56 days still worked, 66 did not).
+_LEIBNIZ = "https://leibniz.zbkb.nl/"
 _COVER_MAX_AGE_S = 56 * 86400
 _DTS_RE = re.compile(r"[?&]dts=(\d+)")
 
 
 def _cover_expired(url: str) -> bool:
-    """Whether a leibniz cover URL is past its signature, so the page can show an
-    empty cover instead of a broken image. Unsigned URLs carry no date to judge."""
-    m = _DTS_RE.search(url) if "leibniz.zbkb.nl" in url else None
+    """Whether leibniz will refuse this cover URL, because its signature is too old
+    or absent, so the page can show an empty cover instead of a broken image."""
+    if not url.startswith(_LEIBNIZ):
+        return False
+    if "sig=" not in url:
+        return True
+    m = _DTS_RE.search(url)
     return bool(m) and time.time() - int(m.group(1)) / 1000 > _COVER_MAX_AGE_S
 
 
@@ -86,7 +91,7 @@ def _cover_srcset(url: str | None, widths: list[int]) -> str:
     the 400px every grid card used to request. Empty for anything else (a list
     provider's CDN ignores ``width=``, so its variants would be one image
     downloaded under several URLs)."""
-    if not url or "leibniz.zbkb.nl" not in url or _cover_expired(url):
+    if not url or not url.startswith(_LEIBNIZ) or _cover_expired(url):
         return ""
     return ", ".join(f"{_coverw(url, w)} {w}w" for w in widths)
 

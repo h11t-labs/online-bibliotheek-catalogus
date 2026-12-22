@@ -249,3 +249,18 @@ def test_cover_pass_stops_when_no_page_yields_a_cover(store, monkeypatch):
     _stub(monkeypatch, handler)
     assert scrape.main(["--covers"]) == 1
     assert len(calls) == 40 + scrape.MAX_BARREN_COVERS
+
+
+def test_unchanged_covers_do_not_stop_the_pass(store, monkeypatch):
+    total = scrape.MAX_BARREN_COVERS + 5
+    for ppn in range(1, total + 1):
+        _put(store, ppn, 60)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return _detail(60)   # a healthy page that still carries the old signature
+
+    _stub(monkeypatch, handler)
+    assert scrape.main(["--covers"]) == 0
+    assert len(calls) == total
