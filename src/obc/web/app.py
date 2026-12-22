@@ -67,7 +67,7 @@ def _cover_expired(url: str) -> bool:
     or absent, so the page can show an empty cover instead of a broken image."""
     if not url.startswith(_LEIBNIZ):
         return False
-    if "sig=" not in url:
+    if not re.search(r"[?&]sig=[^&]", url):
         return True
     m = _DTS_RE.search(url)
     return bool(m) and time.time() - int(m.group(1)) / 1000 > _COVER_MAX_AGE_S

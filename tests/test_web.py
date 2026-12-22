@@ -719,7 +719,7 @@ def test_an_expired_cover_renders_as_an_empty_cover():
         '{% from "_macros.html" import grid_cover %}{{ grid_cover(u) }}')
     assert "<img" in t.render(u=fresh) and "no-cover" not in t.render(u=fresh)
     unsigned = "https://leibniz.zbkb.nl/assets/id/PPN:001?width=320"
-    for url in (expired, unsigned, None):
+    for url in (expired, unsigned, unsigned + "&sig=", None):
         html = t.render(u=url)
         assert "<img" not in html and 'class="no-cover"' in html
 
