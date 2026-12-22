@@ -72,11 +72,18 @@ step above) — lighter than scraping on a small VM.
 
 The refresh must run in the machine that owns the volume, so a stateless **Fly
 scheduled (cron) machine** just triggers `POST /admin/refresh` over Fly's private
-network; the app then runs `scrape --sync` + `lists update` + `normalize` in a
-background thread (returns 202 immediately). Every `OBC_WALK_EVERY_DAYS` the sync
-becomes a `scrape --browse` walk of the whole catalog, which takes hours: it
-re-signs the cover URLs before leibniz stops serving them. The endpoint is protected by a bearer
-token so only the cron can call it.
+network. The bearer-token-protected endpoint returns 202 while the app runs the
+refresh in a background thread. On a seeded volume it runs `scrape --sync` or
+`scrape --browse` if a complete listing walk is due, then the enabled detail
+pass, `scrape --recent`, the enabled cover pass, `lists update`, and `normalize`.
+
+Cover signatures expire after 56–66 days. With `OBC_COVERS=1`, the seeded
+pipeline runs `obc scrape --covers` to renew them from detail pages at a maximum
+of one request per second. It prioritizes missing signatures and signatures
+over 45 days old. A refused listing walk exits early and the pipeline continues.
+Check `GET /healthz` for the latest finished refresh, which includes
+`finished_at` and the `failed` command strings. The endpoint stays at HTTP 200
+and reports `"refresh": null` until the first run finishes.
 
 ```bash
 fly secrets set OBC_REFRESH_TOKEN=$(openssl rand -hex 32)   # shared secret
@@ -98,11 +105,12 @@ catalog and its recommendations together — readers never see one without the o
 | `OBC_REFRESH_TOKEN`      | `…` (secret)                       | Bearer token guarding `POST /admin/refresh`                              |
 | `OBC_REFRESH_ON_STARTUP` | `1`                                | Refresh on every machine start (full harvest on an empty volume, else a sync) |
 | `OBC_ENRICH`             | `1`                                | Let the refresh fetch detail pages too; `0` pauses it                    |
-| `OBC_WALK_EVERY_DAYS`    | `14`                               | Days between full listing walks that re-sign the expiring cover URLs     |
+| `OBC_COVERS`             | `1`                                | Run `scrape --covers` on seeded volumes                                    |
+| `OBC_COVER_BUDGET`       | `20000`                            | Maximum titles selected per cover pass (default 20000)                    |
+| `OBC_WALK_EVERY_DAYS`    | `14`                               | Days between complete listing walks                                      |
 | `NYT_API_KEY`            | `…` (secret)                       | Optional — enables the NYT bestseller lists                              |
 
-All of these except the two secrets are set in `fly.toml`'s `[env]`. `PORT` is
-provided by the host automatically.
+See `fly.toml` for the deployed environment settings. The host provides `PORT`.
 
 > `OBC_SITE_URL` is also settable as a Fly *secret*, which shadows the `[env]`
 > value. Keep the two in sync — a redeploy that drops the secret would otherwise

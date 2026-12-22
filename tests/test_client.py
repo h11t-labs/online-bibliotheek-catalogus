@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 
 import httpx
+import pytest
 
 from obc import client
 
@@ -51,3 +52,61 @@ def test_get_detail_html_returns_none_on_404(monkeypatch):
                       transport=httpx.MockTransport(handler))
     assert c.get_detail_html("123", "een-boek") is None
     c.close()
+
+
+@pytest.mark.parametrize("detail", [False, True])
+@pytest.mark.parametrize(("status", "retry_after"), [
+    (403, "15"), (429, None), (429, "121"), (429, "-1"),
+    (429, "Wed, 21 Oct 2015 07:28:00 GMT"),
+])
+def test_refusals_stop_without_retry(detail, status, retry_after, monkeypatch):
+    calls = []
+    monkeypatch.setattr(time, "sleep", lambda delay: pytest.fail(f"unexpected wait: {delay}"))
+
+    def handler(request):
+        calls.append(request)
+        headers = {"Retry-After": retry_after} if retry_after is not None else {}
+        return httpx.Response(status, headers=headers)
+
+    with (client.Client(cache=False, transport=httpx.MockTransport(handler)) as c,
+          pytest.raises(client.Blocked, match=f"HTTP {status}")):
+        if detail:
+            c.get_detail_html("123", "een-boek")
+        else:
+            c.get_listing_html({})
+    assert len(calls) == 1
+    assert calls[0].headers["User-Agent"] == client.USER_AGENT
+
+
+@pytest.mark.parametrize("statuses", [[429, 200], [429] * 5, [429, 403]])
+def test_short_retry_after_respects_attempt_limit(statuses, monkeypatch):
+    sleeps = []
+    calls = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    def handler(request):
+        status = statuses[len(calls)]
+        calls.append(status)
+        return httpx.Response(status, headers={"Retry-After": "120"}, text="ok")
+
+    with client.Client(per_second=0, cache=False, transport=httpx.MockTransport(handler)) as c:
+        if statuses[-1] == 200:
+            assert c.get_listing_html({}) == "ok"
+        else:
+            with pytest.raises(client.Blocked, match=f"HTTP {statuses[-1]}"):
+                c.get_listing_html({})
+    assert calls == statuses
+    assert sleeps == [120] * (len(statuses) - 1)
+
+
+def test_transport_errors_retry_with_exponential_backoff(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    def handler(request):
+        raise httpx.ConnectError("offline", request=request)
+
+    with (client.Client(per_second=0, cache=False, transport=httpx.MockTransport(handler)) as c,
+          pytest.raises(httpx.ConnectError, match="offline")):
+        c.get_listing_html({})
+    assert sleeps == [2, 4, 8, 16]

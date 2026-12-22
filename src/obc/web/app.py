@@ -568,7 +568,8 @@ async def _route_not_found(request: Request, exc):
 @app.get("/healthz", include_in_schema=False)
 def healthz():
     """Liveness probe — independent of the catalog DB (used by the host's health check)."""
-    return {"status": "ok"}
+    from . import scheduler
+    return {"status": "ok", "refresh": scheduler.last_refresh}
 
 
 _REFRESH_TOKEN = os.environ.get("OBC_REFRESH_TOKEN", "")

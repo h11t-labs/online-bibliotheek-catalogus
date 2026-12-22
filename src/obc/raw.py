@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS records (
     detail_at   TEXT,
     removed_at  TEXT
 );
+CREATE TABLE IF NOT EXISTS cover_attempts (
+    ppn         TEXT PRIMARY KEY,
+    attempted_at REAL NOT NULL
+);
 """
 
 # Columns that belong to the row rather than to the record, folded into the dict
@@ -211,6 +215,34 @@ def live_ppns(conn: sqlite3.Connection) -> set[str]:
     fresh removal would ever pass it."""
     return {r[0] for r in conn.execute(
         "SELECT ppn FROM records WHERE removed_at IS NULL")}
+
+
+def live_count(conn: sqlite3.Connection) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM records WHERE removed_at IS NULL").fetchone()[0]
+
+
+def cover_candidates(conn: sqlite3.Connection, retry_before: float) -> Iterator[sqlite3.Row]:
+    """Stream only the fields needed to select live titles for cover refresh."""
+    conn.execute("DELETE FROM cover_attempts WHERE attempted_at <= ?", (retry_before,))
+    conn.commit()
+    yield from conn.execute(
+        """
+        SELECT r.ppn, json_extract(r.record, '$.slug') AS slug,
+               CAST(json_extract(r.record, '$.year') AS INTEGER) AS year,
+               json_extract(r.record, '$.cover_url') AS cover_url
+        FROM records r LEFT JOIN cover_attempts a ON a.ppn = r.ppn
+        WHERE r.removed_at IS NULL AND a.ppn IS NULL AND slug <> ''
+        """
+    )
+
+
+def note_cover_attempt(conn: sqlite3.Connection, ppn: str, attempted_at: float) -> None:
+    conn.execute(
+        "INSERT INTO cover_attempts (ppn, attempted_at) VALUES (?, ?) "
+        "ON CONFLICT(ppn) DO UPDATE SET attempted_at = excluded.attempted_at",
+        (ppn, attempted_at),
+    )
 
 
 def mark_removed(conn: sqlite3.Connection, ppns: Iterable[str]) -> int:

@@ -9,11 +9,15 @@ the next run would then enumerate nothing and wipe the catalog.
 from __future__ import annotations
 
 import json
+import runpy
+import sys
 from datetime import date
 
+import httpx
 import pytest
 
 from obc import scrape
+from obc.client import Client
 from obc.listing import NotAResultsPage
 
 
@@ -103,6 +107,8 @@ def paths(tmp_path, monkeypatch):
     """Point scrape's data paths at a tmp dir; return the tmp dir."""
     monkeypatch.setattr(scrape, "CHECKPOINT", tmp_path / "checkpoint.json")
     monkeypatch.setattr(scrape, "EREADER_FILE", tmp_path / "ereader.json")
+    monkeypatch.setattr(scrape, "GENRES_FILE", tmp_path / "genres.json")
+    monkeypatch.setattr(scrape, "RECENT_FILE", tmp_path / "recent.json")
     monkeypatch.setattr(scrape, "RAW_DB", tmp_path / "raw.db")
     monkeypatch.setattr(scrape, "WALK_MARKER", tmp_path / "last_walk.json")
     return tmp_path
@@ -902,5 +908,109 @@ def test_the_recency_pass_keeps_what_it_had_when_a_page_breaks(paths):
                 raise NotAResultsPage("geblokkeerd")
             return _listing_html([("001", "a"), ("002", "b")])
 
+    scrape.RECENT_FILE.write_text('{"003": 0}')
     rank = scrape.collect_recent(HalfBrokenClient())
     assert set(rank) == {"001", "002"}
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
+
+
+@pytest.mark.parametrize("args", [
+    ["--sync"], ["--full"], ["--ereader"], ["--genres"], ["--recent"],
+    ["--details"], ["--from-file", "pairs.txt"], ["--covers"],
+])
+def test_refusal_exits_each_pass_immediately(args, paths, monkeypatch):
+    monkeypatch.chdir(paths)
+    (paths / "pairs.txt").write_text("001,a\n002,b\n")
+    _seed_records(None, [("001", "a"), ("002", "b")])
+    scrape.GENRES_FILE.write_text('{"003": ["genre"]}')
+    scrape.RECENT_FILE.write_text('{"003": 0}')
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429)
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(sys, "argv", ["obc", "scrape", *args])
+    errors = []
+    sink = scrape.logger.add(errors.append, level="ERROR")
+    try:
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_module("obc.cli", run_name="__main__")
+    finally:
+        scrape.logger.remove(sink)
+
+    assert exc.value.code == 1
+    assert len(calls) == 1
+    stored = _stored("002")
+    assert stored and stored["slug"] == "b"
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
+    assert json.loads(scrape.GENRES_FILE.read_text()) == {"003": ["genre"]}
+    assert len(errors) == 1
+    assert "HTTP 429" in errors[0] and "Traceback" not in errors[0]
+
+
+def test_a_refused_browse_walk_keeps_finished_cells_and_records(paths, monkeypatch):
+    monkeypatch.setattr(scrape, "LANGS", ["dut", "eng", "fre"])
+    _seed_records(None, [("001", "a"), ("002", "b")])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        language = request.url.params["taal"]
+        if language != "dut":
+            return httpx.Response(403)
+        rows = [("003", "c")] if request.url.path.endswith("catalogus.html") else []
+        return httpx.Response(200, text=_listing_html(rows))
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    assert scrape.main(["--browse"]) == 1
+    assert [r.url.params["taal"] for r in calls] == ["dut", "dut", "eng"]
+    assert scrape._load_done() == {"all:ebook:dut"}
+    assert not scrape.WALK_MARKER.exists()
+    prior, added = _stored("002"), _stored("003")
+    assert prior and not prior.get("removed_at")
+    assert added and added["slug"] == "c"
+
+
+def test_recent_preserves_old_ranks_when_empty_and_publishes_at_page_limit(paths):
+    scrape.RECENT_FILE.write_text('{"003": 0}')
+
+    def handler(request):
+        rows = [("002", "b"), ("001", "a")] if request.url.path.endswith("catalogus.html") else []
+        return httpx.Response(200, text=_listing_html(rows))
+
+    with Client(cache=False, transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, text=_listing_html([])))) as client:
+        assert scrape.collect_recent(client) == {}
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
+    with Client(cache=False, transport=httpx.MockTransport(handler)) as client:
+        scrape.collect_recent(client, max_page=1)
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"002": 0, "001": 1}
+
+
+@pytest.mark.parametrize("result", ["empty", "partial", "complete", "blocked"])
+def test_genres_only_writes_a_complete_nonempty_result(result, paths, monkeypatch):
+    monkeypatch.setattr(scrape, "FORMATS", {"ebook": "E-book"})
+    monkeypatch.setattr(scrape, "LANGS", ["dut"])
+    monkeypatch.setattr(scrape, "GENRES_VW", {"2.0": "Literatuur & Romans"})
+    monkeypatch.setattr(scrape, "GENRES_JD", {})
+    scrape.GENRES_FILE.write_text('{"003": ["genre"]}')
+
+    def handler(request):
+        if request.url.path.endswith(".2.html"):
+            if result == "partial":
+                return httpx.Response(404)
+            if result == "blocked":
+                return httpx.Response(403)
+            return httpx.Response(200, text=_listing_html([]))
+        rows = [] if result == "empty" else [("001", "a")]
+        return httpx.Response(200, text=_listing_html(rows))
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    assert scrape.main(["--genres", "--formats", "ebook"]) == (1 if result == "blocked" else 0)
+    expected = {"001": ["Literatuur & Romans"]} if result == "complete" else {"003": ["genre"]}
+    assert json.loads(scrape.GENRES_FILE.read_text()) == expected

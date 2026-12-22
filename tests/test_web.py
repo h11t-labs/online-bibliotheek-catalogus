@@ -289,10 +289,19 @@ def test_lists_pages(client):
     assert client.get("/lijst/zzznope").status_code == 404
 
 
-def test_stats_health_static(client):
+def test_stats_health_static(client, monkeypatch):
+    from obc.web import scheduler
+
+    monkeypatch.setattr(scheduler, "last_refresh", None)
     assert client.get("/statistieken").status_code == 200
     assert client.get("/favicon.svg").status_code == 200
-    assert client.get("/healthz").json() == {"status": "ok"}
+    assert client.get("/healthz").json() == {"status": "ok", "refresh": None}
+
+    outcome = {"finished_at": "2026-12-22T10:00:00+00:00", "failed": ["scrape --browse"]}
+    monkeypatch.setattr(scheduler, "last_refresh", outcome)
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "refresh": outcome}
 
 
 def test_about_page(client):

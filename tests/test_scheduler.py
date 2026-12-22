@@ -6,8 +6,10 @@ lock and the full-vs-sync command selection."""
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
+from datetime import datetime
 
 import pytest
 
@@ -23,6 +25,7 @@ def walk_marker(tmp_path, monkeypatch):
     marker.write_text("{}")
     monkeypatch.setattr(scrape, "WALK_MARKER", marker)
     monkeypatch.delenv("OBC_WALK_EVERY_DAYS", raising=False)
+    monkeypatch.delenv("OBC_COVERS", raising=False)
     return marker
 
 
@@ -193,3 +196,55 @@ def test_default_cmds_walks_the_listing_before_covers_expire(tmp_path, monkeypat
     # a volume from before the marker existed heals on its first refresh
     walk_marker.unlink()
     assert scheduler._default_cmds()[0] == ["scrape", "--browse"]
+
+
+def test_covers_are_gated_and_follow_the_harvest_and_details(tmp_path, monkeypatch, walk_marker):
+    monkeypatch.setattr(scrape, "RAW_DB", tmp_path / "raw.db")
+    monkeypatch.setattr(scheduler, "_schema_stale", lambda: False)
+    monkeypatch.setenv("OBC_ENRICH", "1")
+    monkeypatch.setenv("OBC_COVERS", "1")
+    assert ["scrape", "--covers"] not in scheduler._default_cmds()
+    _seed_store(tmp_path)
+    walk_marker.unlink()
+    assert scheduler._default_cmds() == [
+        ["scrape", "--browse"], ["scrape", "--details"], ["scrape", "--recent"],
+        ["scrape", "--covers"], ["lists", "update"], ["normalize"],
+    ]
+    monkeypatch.setenv("OBC_COVERS", "0")
+    assert ["scrape", "--covers"] not in scheduler._default_cmds()
+
+
+def test_refresh_records_failures_and_runs_the_remaining_commands(monkeypatch):
+    monkeypatch.setattr(scheduler, "last_refresh", None)
+    cmds = [["scrape", "--browse"], ["scrape", "--details"], ["scrape", "--covers"],
+            ["lists", "update"], ["normalize"]]
+    calls = []
+
+    def run(argv, *, check):
+        assert check is True
+        assert argv[0] == "obc"
+        cmd = argv[1:]
+        calls.append(cmd)
+        if cmd == ["scrape", "--browse"]:
+            raise subprocess.CalledProcessError(1, argv)
+        if cmd == ["lists", "update"]:
+            raise OSError("failed to start")
+
+    monkeypatch.setattr(scheduler.subprocess, "run", run)
+    errors = []
+    sink = scheduler.logger.add(errors.append, level="ERROR")
+    try:
+        scheduler._run(cmds)
+        outcome = scheduler.last_refresh
+        assert outcome is not None
+        assert outcome["failed"] == ["scrape --browse", "lists update"]
+        assert datetime.fromisoformat(outcome["finished_at"]).tzinfo is not None
+        assert calls == cmds
+        assert len(errors) == 1
+        assert "scrape --browse, lists update" in errors[0]
+
+        scheduler._run([["normalize"]])
+        assert scheduler.last_refresh and scheduler.last_refresh["failed"] == []
+        assert len(errors) == 1
+    finally:
+        scheduler.logger.remove(sink)
