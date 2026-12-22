@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import no_cover %}
 {% block title %}{{ lst['name'] }} · Online Bibliotheek Catalogus{% endblock %}
 {% block style %}
   .lh{margin:6px 0 22px}
@@ -54,7 +55,7 @@
     {% if it['ppn'] %}
     <a class="row" href="{{ book_path(it) }}">
       <span class="badge-n">{{ label or '·' }}</span>
-      <span class="thumb"><img loading="lazy" src="{{ (it['bcover'] or it['cover_url'])|coverw(120) }}" alt=""></span>
+      <span class="thumb">{% set src = it['bcover']|coverw(120) or it['cover_url']|coverw(120) %}{% if src %}<img loading="lazy" src="{{ src }}" alt="">{% else %}{{ no_cover() }}{% endif %}</span>
       <span class="meta"><div class="t">{{ it['title'] or '—' }}</div><div class="a">{{ it['author'] or '' }}</div>{% if it['won'] == 1 %}<div class="a" style="color:var(--accent);font-weight:700">✓ Gewonnen</div>{% elif it['won'] == 0 %}<div class="a">Genomineerd</div>{% endif %}</span>
       <span class="right">
         {# every format the book exists in, not the one edition it was matched from #}
@@ -66,7 +67,7 @@
     {% else %}
     <div class="row gone" title="Niet beschikbaar in de bibliotheek">
       <span class="badge-n empty">{{ label or '·' }}</span>
-      <span class="thumb">{% if it['cover_url'] %}<img loading="lazy" src="{{ it['cover_url'] }}" alt="">{% endif %}</span>
+      <span class="thumb">{% if it['cover_url'] %}<img loading="lazy" src="{{ it['cover_url'] }}" alt="">{% else %}{{ no_cover() }}{% endif %}</span>
       <span class="meta"><div class="t">{{ it['title'] or '—' }}</div><div class="a">{{ it['author'] or '' }}</div>{% if it['won'] == 1 %}<div class="a" style="color:var(--accent);font-weight:700">✓ Gewonnen</div>{% elif it['won'] == 0 %}<div class="a">Genomineerd</div>{% endif %}</span>
       <span class="right"><span class="pill out">niet in bibliotheek</span></span>
     </div>

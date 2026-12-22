@@ -18,13 +18,21 @@
 {%- endmacro %}
 
 
+{% macro no_cover() -%}
+{# Stands in for a cover that is missing or whose signature expired. Decorative:
+   every card names its title in text next to it. #}
+<span class="no-cover" aria-hidden="true"><svg><use href="#ic-book"/></svg></span>
+{%- endmacro %}
+
+
 {% macro cover_img(url, widths, sizes, alt="", eager=False) -%}
 {# A cover the browser sizes itself: ``widths`` are the leibniz variants on
    offer, ``sizes`` how wide the image renders. ``eager`` is for the first
    screenful: a lazy image is only requested once layout says it is visible,
    which held back exactly the covers a reader sees first. #}
+{%- set src = url|coverw(widths|last) -%}
 {%- set ss = url|cover_srcset(widths) -%}
-<img src="{{ url|coverw(widths|last) }}"{% if ss %} srcset="{{ ss }}" sizes="{{ sizes }}"{% endif %} {% if eager %}fetchpriority="high"{% else %}loading="lazy"{% endif %} decoding="async" alt="{{ alt }}">
+{% if src %}<img src="{{ src }}"{% if ss %} srcset="{{ ss }}" sizes="{{ sizes }}"{% endif %} {% if eager %}fetchpriority="high"{% else %}loading="lazy"{% endif %} decoding="async" alt="{{ alt }}">{% else %}{{ no_cover() }}{% endif %}
 {%- endmacro %}
 
 {# The shared book grid (base.html .grid): 168px minimum columns in a 1192px

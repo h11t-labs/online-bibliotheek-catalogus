@@ -22,6 +22,7 @@ import datetime
 import os
 import re
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlencode
@@ -54,11 +55,24 @@ _STATIC = Path(__file__).parent / "static"
 # --------------------------------------------------------------------------- #
 # Jinja helpers (presentation)
 # --------------------------------------------------------------------------- #
+# Leibniz answers 410 once a cover signature is about two months old (measured:
+# 56 days still worked, 66 did not).
+_COVER_MAX_AGE_S = 56 * 86400
+_DTS_RE = re.compile(r"[?&]dts=(\d+)")
+
+
+def _cover_expired(url: str) -> bool:
+    """Whether a leibniz cover URL is past its signature, so the page can show an
+    empty cover instead of a broken image. Unsigned URLs carry no date to judge."""
+    m = _DTS_RE.search(url) if "leibniz.zbkb.nl" in url else None
+    return bool(m) and time.time() - int(m.group(1)) / 1000 > _COVER_MAX_AGE_S
+
+
 def _coverw(url: str | None, width: int = 400) -> str:
-    """Request a larger cover size. The leibniz signature stays valid when only
-    the width changes, but not forever: it expires about two months after its
-    ``dts``, which is why the refresh re-walks the catalog (scheduler._walk_due)."""
-    if not url:
+    """Request a larger cover size, or "" when there is no cover to show. The
+    leibniz signature stays valid when only the width changes, but not forever
+    (see :func:`_cover_expired`), which is why the refresh keeps re-signing."""
+    if not url or _cover_expired(url):
         return ""
     if "width=" in url:
         return re.sub(r"width=\d+", f"width={width}", url)
@@ -72,7 +86,7 @@ def _cover_srcset(url: str | None, widths: list[int]) -> str:
     the 400px every grid card used to request. Empty for anything else (a list
     provider's CDN ignores ``width=``, so its variants would be one image
     downloaded under several URLs)."""
-    if not url or "leibniz.zbkb.nl" not in url:
+    if not url or "leibniz.zbkb.nl" not in url or _cover_expired(url):
         return ""
     return ", ".join(f"{_coverw(url, w)} {w}w" for w in widths)
 

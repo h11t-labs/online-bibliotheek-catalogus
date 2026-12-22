@@ -4,6 +4,7 @@ The pages a reader sees. Crawler-facing behaviour lives in test_seo.py, the
 derived indexes behind the hubs in test_indexes.py."""
 
 import re
+import time
 
 from helpers import jsonld
 
@@ -690,3 +691,30 @@ def test_srcset_only_for_leibniz_covers():
     assert _cover_srcset(LEIBNIZ, [200, 400]) == (
         "https://leibniz.zbkb.nl/assets/id/PPN:001?sig=x&width=200 200w, "
         "https://leibniz.zbkb.nl/assets/id/PPN:001?sig=x&width=400 400w")
+
+
+def _signed_cover(age_days: float) -> str:
+    dts = int((time.time() - age_days * 86400) * 1000)
+    return f"https://leibniz.zbkb.nl/assets/id/PPN:001?dts={dts}&sig=x&width=320"
+
+
+def test_an_expired_cover_renders_as_an_empty_cover():
+    # leibniz answers 410 on these, which filled every card with a broken image
+    from obc.web.app import _cover_srcset, _coverw, _templates
+
+    fresh, expired = _signed_cover(40), _signed_cover(66)
+    assert _coverw(fresh, 200).endswith("width=200")
+    assert _coverw(expired) == "" and _cover_srcset(expired, [200, 400]) == ""
+
+    t = _templates.env.from_string(
+        '{% from "_macros.html" import grid_cover %}{{ grid_cover(u) }}')
+    assert "<img" in t.render(u=fresh) and "no-cover" not in t.render(u=fresh)
+    for url in (expired, None):
+        html = t.render(u=url)
+        assert "<img" not in html and 'class="no-cover"' in html
+
+
+def test_only_leibniz_covers_expire():
+    from obc.web.app import _coverw
+
+    assert _coverw("https://static01.nyt.com/cover.jpg?dts=1", 200)
