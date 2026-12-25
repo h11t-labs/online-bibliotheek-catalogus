@@ -20,6 +20,7 @@ import sqlite3
 import time
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 
 from . import db, raw, work
@@ -43,7 +44,7 @@ from .textnorm import (
     split_authors,
     valid_language,
 )
-from .util import read_json
+from .util import is_isbn, read_json
 
 
 def _load_aux(db_path: Path | None = None) -> tuple[set, bool, dict, dict, dict, str]:
@@ -163,6 +164,10 @@ def _prepass(records: Iterable[dict]) -> tuple[dict, dict, dict, tuple, dict]:
             if g.get("name") and g.get("code"):
                 genre_code.setdefault((aud, g["name"]), g["code"])
                 genre_count[(aud, g["name"])] += 1
+    # Current pages name the twin edition by ISBN, meta is keyed by PPN.
+    for ppn, m in meta.items():
+        if any(is_isbn(i) for i in m.related_ppns):
+            meta[ppn] = replace(m, related_ppns=tuple(by_isbn.get(i, i) for i in m.related_ppns))
     canon = {k: ctr.most_common(1)[0][0] for k, ctr in groups.items()}
     work_of = work.group_editions(
         meta, work.load_overrides(RAW_DIR / "work_overrides.json"))

@@ -1,8 +1,8 @@
-"""Parse an onlinebibliotheek.nl ``/catalogus/{ppn}/{slug}`` detail page into a record.
+"""Parse an onlinebibliotheek.nl ``/catalogus/…`` detail page into a record.
 
 The detail pages are server-rendered AEM HTML with a stable structure:
 
-* ``<link rel="canonical">``           -> PPN + slug + canonical URL
+* ``<link rel="canonical">``           -> PPN or ISBN + slug + canonical URL
 * ``<span class="creator">``           -> author(s)
 * ``<span class="title">``             -> title
 * ``<title>`` (``... | <format> | ``)  -> format (e-book / luisterboek)
@@ -19,9 +19,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 from .htmlutil import node_text
+from .util import CATALOG_LINK_RE, catalog_url
 
 # Dutch <dt> label -> normalised field name. The "Onderwerpen" label varies
 # ("Onderwerpen: Volwassenen" / "Onderwerpen: Jeugd") so it is matched by prefix.
@@ -52,12 +53,38 @@ def _parse_serie(value: str) -> tuple[str | None, int | None]:
     name = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", value).strip(" .,;")
     return (name or None), no
 
-# onlinebibliotheek.nl: /catalogus/{ppn}/{slug}
-_CANONICAL_RE = re.compile(r"/catalogus/([0-9xX]+)/([^/?#]+)")
+# The twin edition's link since December 2026: /zoekresultaten/titel.ISBN-{isbn}.html/{slug}/
+_RELATED_ISBN_RE = re.compile(r"/titel\.ISBN-([0-9]{13})\.html")
+# A curated genre link: ?onderwerpVolwassenen=4.10
+_GENRE_LINK_RE = re.compile(r"onderwerp(Volwassenen|Jeugd)=([0-9]+)\.([0-9]+)")
 # bibliotheek.nl canonical variant: /catalogus/titel.{ppn}.html/{slug}/
 _CANONICAL_TITEL_RE = re.compile(r"/catalogus/titel\.([0-9xX]+)\.html/?([^/?#]*)")
 # cover URL carries the PPN: .../id/PPN%3A{ppn} or PPN:{ppn}
 _COVER_PPN_RE = re.compile(r"PPN(?:%3A|:)([0-9xX]+)", re.IGNORECASE)
+
+
+def _curated_genres(dd) -> tuple[list[tuple[str, str]], str | None]:
+    """``([(facet code, name)], audience)`` from a block of curated genres.
+
+    The main genre used to be a link of its own (code ``4.0``). Now it is plain
+    text in front of each subgenre, "Spanning & Thrillers: <a>Thrillers</a>", so
+    it is taken from there and given the code it always had.
+    """
+    coded: dict[str, str] = {}
+    audience = None
+    for a in dd.find_all("a", href=True):
+        m = _GENRE_LINK_RE.search(a["href"])
+        name = node_text(a)
+        if not m or not name:
+            continue
+        audience = m.group(1)
+        coded.setdefault(f"{m.group(2)}.{m.group(3)}", name)
+        before = a.previous_sibling
+        if isinstance(before, NavigableString):
+            main = before.split("|")[-1].strip()
+            if main.endswith(":"):
+                coded.setdefault(f"{m.group(2)}.0", " ".join(main[:-1].split()))
+    return list(coded.items()), audience
 
 
 def parse_detail(html: str, ppn: str | None = None) -> dict[str, Any]:
@@ -73,13 +100,14 @@ def parse_detail(html: str, ppn: str | None = None) -> dict[str, Any]:
     cover_url = img.get("src") if img and img.get("src") else None
 
     # --- ppn / slug --------------------------------------------------------
-    slug = None
+    slug = page_id = None
     canonical = soup.find("link", rel="canonical")
     canon_href = canonical.get("href") if canonical else None
     if canon_href:
-        m = _CANONICAL_RE.search(canon_href) or _CANONICAL_TITEL_RE.search(canon_href)
+        m = CATALOG_LINK_RE.search(canon_href) or _CANONICAL_TITEL_RE.search(canon_href)
         if m:
-            ppn = ppn or m.group(1)
+            page_id = m.group(1)
+            ppn = ppn or page_id
             slug = m.group(2) or None
     if not ppn and cover_url:
         m = _COVER_PPN_RE.search(cover_url)
@@ -91,7 +119,8 @@ def parse_detail(html: str, ppn: str | None = None) -> dict[str, Any]:
     rec: dict[str, Any] = {
         "ppn": ppn,
         "slug": slug,
-        "url": f"https://www.onlinebibliotheek.nl/catalogus/{ppn}/{slug or ''}".rstrip("/"),
+        # without a canonical link there is no address to report, only a guess
+        "url": catalog_url(page_id or ppn, slug) if slug else None,
     }
     # No made-up fallback when the page has no cover: leibniz refuses any URL
     # without a signature (400), and a truthy dead URL here would be merged over
@@ -148,13 +177,11 @@ def parse_detail(html: str, ppn: str | None = None) -> dict[str, Any]:
 
         if low.startswith("onderwerpen"):
             parts = [s.strip() for s in re.split(r"[|·•]", value) if s.strip()]
-            if ":" in label:  # "Onderwerpen: Jeugd" -> the curated genre facets
-                audience = label.split(":", 1)[1].strip() or None
-                # the genre links carry the hierarchical facet code (major.minor)
-                coded = [(m.group(1), node_text(a))
-                         for a in dd.find_all("a", href=True)
-                         if (m := re.search(r"onderwerp\w*=([0-9]+\.[0-9]+)", a["href"]))
-                         and node_text(a)]
+            # The curated genres are labelled "Onderwerpen: Jeugd" on older pages
+            # and "Onderwerpen 0 - 18 jaar" now, so go by the links instead.
+            coded, facet_audience = _curated_genres(dd)
+            if coded or ":" in label:
+                audience = facet_audience or label.partition(":")[2].strip() or None
                 genres.extend({"code": c, "name": n} for c, n in coded)
                 subjects.extend([n for _, n in coded] or parts)
             else:             # plain "Onderwerpen" -> free keyword tags
@@ -170,13 +197,15 @@ def parse_detail(html: str, ppn: str | None = None) -> dict[str, Any]:
         if not field:
             continue
         if field == "also_available_as":
-            # The block's <a href> points straight at the twin edition's PPN — the
+            # The block's <a href> points straight at the twin edition (its PPN, or
+            # its ISBN on current pages; normalize resolves the latter) — the
             # library asserting "these two items are one book" itself, which beats
             # any title/author key. The label text is kept as well (it is what the
             # audit report counts missed merges against).
             rec.setdefault(field, value)
             ppns = [m.group(1) for a in dd.find_all("a", href=True)
-                    if (m := _CANONICAL_RE.search(a["href"]))]
+                    if (m := CATALOG_LINK_RE.search(a["href"])
+                        or _RELATED_ISBN_RE.search(a["href"]))]
             if ppns:
                 rec["related_ppns"] = ppns
             continue

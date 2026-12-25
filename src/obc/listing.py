@@ -18,8 +18,8 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 from .htmlutil import node_text
+from .util import CATALOG_LINK_RE, catalog_url, is_isbn
 
-_PPN_RE = re.compile(r"/catalogus/([0-9xX]+)/([^/?#\"]+)")
 _PAGER_RE = re.compile(r"zoekresultaten\.catalogus\.(\d+)\.html")
 _YEAR_RE = re.compile(r"\b(1\d{3}|20\d{2})\b")
 # "Resultaat 1 - 20 <span class="additional">(van 3124)</span>" — the claimed
@@ -32,6 +32,14 @@ class NotAResultsPage(ValueError):
     interstitial, redesign). Distinct from a results page with zero hits: an
     error page silently parsed as "empty" once terminated an enumeration cell
     early, which marked everything unseen as removed."""
+
+
+class UnreadableResults(Exception):
+    """A results page that holds results we cannot read: the site changed its
+    markup. Deliberately not a :class:`NotAResultsPage`. That one is caught per
+    page or cell so a walk can carry on, while this one affects every page and
+    has to end the run as a failure. When the links moved from PPN to ISBN, every
+    page parsed to zero titles and each pass still reported success."""
 
 
 def _is_results_page(soup: BeautifulSoup) -> bool:
@@ -70,18 +78,21 @@ def total_results(html: str) -> int | None:
 
 
 def parse_listing(html: str) -> tuple[list[dict[str, Any]], int]:
+    """``ppn`` is the id in the link: an ISBN on the current site. The scraper
+    maps it to the PPN we already know the title by (``scrape._listing``)."""
     soup = BeautifulSoup(html, "lxml")
     if not _is_results_page(soup):
         raise NotAResultsPage(
             "geen resultatenpagina (geblokkeerd, verplaatst of foutpagina?)")
     records: list[dict[str, Any]] = []
 
-    for li in soup.select("ul.rich-list > li"):
+    items = soup.select("ul.rich-list > li")
+    for li in items:
         link = li.find("a", class_="image-link") or li.find("a", href=True)
         href = link.get("href") if link else None
         if not href:
             continue
-        m = _PPN_RE.search(href)
+        m = CATALOG_LINK_RE.search(href)
         if not m:
             continue
         ppn, slug = m.group(1), m.group(2)
@@ -89,13 +100,16 @@ def parse_listing(html: str) -> tuple[list[dict[str, Any]], int]:
         rec: dict[str, Any] = {
             "ppn": ppn,
             "slug": slug,
-            "url": f"https://www.onlinebibliotheek.nl/catalogus/{ppn}/{slug}",
+            "url": catalog_url(ppn, slug),
             "title": node_text(li.select_one("span.title")) or None,
             "author": (node_text(li.select_one("span.creator")).rstrip(" |").strip()
                        or None),
             "summary": node_text(li.select_one("p.maintext")) or None,
             "source": "listing",
         }
+
+        if is_isbn(ppn):
+            rec["isbn"] = ppn
 
         img = li.select_one("img.cover, img.viz")
         if img and img.get("src"):
@@ -113,6 +127,9 @@ def parse_listing(html: str) -> tuple[list[dict[str, Any]], int]:
         _parse_additional(li, rec)
         records.append(rec)
 
+    if items and not records:
+        raise UnreadableResults(
+            f"{len(items)} resultaten op de pagina, geen enkele titel herkend")
     return records, max_page(html)
 
 

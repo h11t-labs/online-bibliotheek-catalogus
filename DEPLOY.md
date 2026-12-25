@@ -73,14 +73,22 @@ step above) — lighter than scraping on a small VM.
 The refresh must run in the machine that owns the volume, so a stateless **Fly
 scheduled (cron) machine** just triggers `POST /admin/refresh` over Fly's private
 network. The bearer-token-protected endpoint returns 202 while the app runs the
-refresh in a background thread. On a seeded volume it runs `scrape --sync` or
-`scrape --browse` if a complete listing walk is due, then the enabled detail
-pass, `scrape --recent`, the enabled cover pass, `lists update`, and `normalize`.
+refresh in a background thread. On a seeded volume it runs `scrape --sync`, the
+enabled detail pass, `scrape --recent`, the enabled cover pass, `lists update`, and
+`normalize`. If a complete listing walk is due, `scrape --browse` runs last, and the
+next refresh publishes what it found. A complete walk takes many hours; a refresh
+that is triggered while it runs is skipped (409).
+
+The library links titles by ISBN since December 2026. A title we already knew keeps
+its PPN as key; a new one is stored under its ISBN. A results page without a single
+recognised title fails the step. Filtered searches, which `--browse`, `--genres` and
+`--ereader` depend on, were still refused with a 429 on 2026-12-25, so removed titles
+are not detected and `scrape --browse` shows up under `failed`.
 
 Cover signatures expire after 56–66 days. With `OBC_COVERS=1`, the seeded
 pipeline runs `obc scrape --covers` to renew them from detail pages at a maximum
 of one request per second. It prioritizes missing signatures and signatures
-over 45 days old. A refused listing walk exits early and the pipeline continues.
+over 45 days old. A refused step exits early and the pipeline continues.
 Check `GET /healthz` for the latest finished refresh, which includes
 `finished_at` and the `failed` command strings. The endpoint stays at HTTP 200
 and reports `"refresh": null` until the first run finishes.
@@ -108,6 +116,7 @@ catalog and its recommendations together — readers never see one without the o
 | `OBC_COVERS`             | `1`                                | Run `scrape --covers` on seeded volumes                                    |
 | `OBC_COVER_BUDGET`       | `20000`                            | Maximum titles selected per cover pass (default 20000)                    |
 | `OBC_WALK_EVERY_DAYS`    | `14`                               | Days between complete listing walks                                      |
+| `OBC_LISTING_INTERVAL_S` | `10`                               | Seconds between two listing pages                                        |
 | `NYT_API_KEY`            | `…` (secret)                       | Optional — enables the NYT bestseller lists                              |
 
 See `fly.toml` for the deployed environment settings. The host provides `PORT`.

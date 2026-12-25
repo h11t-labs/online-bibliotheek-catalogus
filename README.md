@@ -180,7 +180,7 @@ detail pages at up to one request per second. It prioritizes live titles with
 missing signatures or signatures over 45 days old, in publication-year order
 with the newest first. If fewer titles are urgent, it fills a daily target of
 one forty-second of the live catalog, rounded up, with the oldest signatures
-over 14 days old. The pass keeps only newer signatures and waits 14 days
+over 14 days old. The pass keeps only newer signatures and waits three days
 before revisiting a title that yielded no newer cover. `--limit` can reduce
 the number of titles selected for one run.
 
@@ -189,6 +189,7 @@ the number of titles selected for one run.
 | `OBC_COVERS` | Off | Set to `1` to run `--covers` during refreshes on seeded volumes |
 | `OBC_COVER_BUDGET` | `20000` | Maximum titles selected by `--covers` per run |
 | `OBC_WALK_EVERY_DAYS` | `14` | Days between complete listing walks |
+| `OBC_LISTING_INTERVAL_S` | `10` | Seconds between two listing pages; faster is refused with a 429 |
 
 ## How it works
 
@@ -203,13 +204,14 @@ the number of titles selected for one run.
   resumable per `(format, year)` via `data/checkpoint.json`.
 - **Listing vs detail metadata**: listing rows give title, author, summary,
   language, year, publisher, format, pages/duration, size, cover. `--details`
-  then fetches **detail pages** (`/catalogus/{ppn}/{slug}.html`,
+  then fetches **detail pages** (`/catalogus/isbn/{isbn}/{slug}.html`,
   `detail.parse_detail`) to add ISBN, the full subject/genre list, narrator,
   audience (doelgroep), age band, series, keywords and the "ook beschikbaar als"
   cross-links. `client.Client` fetches politely (descriptive UA, configurable
   rate, backoff, on-disk HTML cache in `data/raw/html/`).
 - **One raw store, two kinds of thing in it** (`raw.py`): `data/raw/raw.db` holds
-  one row per PPN with the detail page **as the library served it** (gzipped) and
+  one row per title (keyed by PPN, or by ISBN for titles first seen since December
+  2026, when the library stopped showing PPNs) with the detail page **as the library served it** (gzipped) and
   the parsed record derived from it. Keeping only the parse means a change to the
   *parser* forces a re-scrape — which is what happened when the parser learned to
   keep the "ook beschikbaar als" hrefs it had been discarding, and recovering them

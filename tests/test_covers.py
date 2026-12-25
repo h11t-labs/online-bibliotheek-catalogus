@@ -141,7 +141,7 @@ def test_cover_refresh_reads_no_blobs_and_preserves_concurrent_updates(store, mo
     assert removed and removed["removed_at"] and removed["cover_url"] == _cover(60)
 
 
-def test_missing_or_stale_covers_are_retried_after_fourteen_days(store, monkeypatch):
+def test_missing_or_stale_covers_are_retried_after_a_few_days(store, monkeypatch):
     for ppn in range(1, 5):
         _put(store, ppn, 60)
     calls = []
@@ -159,11 +159,12 @@ def test_missing_or_stale_covers_are_retried_after_fourteen_days(store, monkeypa
     assert scrape.main(["--covers", "--limit", "3"]) == 0
     assert calls == ["001", "002", "003"]
     calls.clear()
-    monkeypatch.setattr(time, "time", lambda: NOW + 14 * DAY - 1)
+    hold = scrape.COVER_RETRY_DAYS * DAY
+    monkeypatch.setattr(time, "time", lambda: NOW + hold - 1)
     assert scrape.main(["--covers"]) == 0
     assert calls == ["004"]
     calls.clear()
-    monkeypatch.setattr(time, "time", lambda: NOW + 14 * DAY)
+    monkeypatch.setattr(time, "time", lambda: NOW + hold)
     assert scrape.main(["--covers"]) == 0
     assert calls == ["001", "002", "003"]
 
@@ -264,3 +265,71 @@ def test_unchanged_covers_do_not_stop_the_pass(store, monkeypatch):
     _stub(monkeypatch, handler)
     assert scrape.main(["--covers"]) == 0
     assert len(calls) == total
+
+
+def test_retries_come_last_and_never_stop_the_pass(store, monkeypatch):
+    retried = scrape.MAX_BARREN_COVERS + 5
+    for ppn in range(1, retried + 1):
+        _put(store, ppn, 60, year=2026)
+        raw.note_cover_attempt(store, f"{ppn:03}", NOW - 4 * DAY)
+    store.commit()
+    _put(store, 900, 60, year=1990)
+    _put(store, 901, 60, year=1980)
+    calls = []
+
+    def handler(request):
+        ppn = request.url.path.split("/")[2]
+        calls.append(ppn)
+        return _detail(0) if ppn in ("900", "001") else httpx.Response(200, text="<html></html>")
+
+    _stub(monkeypatch, handler)
+    assert scrape.main(["--covers"]) == 0
+    assert calls[:2] == ["900", "901"] and len(calls) == retried + 2
+    held = {r[0] for r in store.execute("SELECT ppn FROM cover_attempts")}
+    assert "001" not in held and "002" in held   # a success ends the hold
+
+
+def test_a_small_budget_gets_round_to_every_retry(store, monkeypatch):
+    for ppn, days in ((1, 4), (2, 5), (3, 6)):
+        _put(store, ppn, 60, year=2030 - ppn)
+        raw.note_cover_attempt(store, f"{ppn:03}", NOW - days * DAY)
+    store.commit()
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path.split("/")[2])
+        return httpx.Response(404)
+
+    _stub(monkeypatch, handler)
+    assert scrape.main(["--covers", "--limit", "2"]) == 0
+    assert calls == ["003", "002"]
+
+
+@pytest.mark.parametrize(("gone", "code"), [(60, 0), (scrape.MAX_MISSING_COVERS, 1)])
+def test_dropped_titles_only_stop_the_pass_in_bulk(store, monkeypatch, gone, code):
+    for ppn in range(gone + 1):
+        _put(store, ppn, 60)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(404)
+
+    _stub(monkeypatch, handler)
+    assert scrape.main(["--covers"]) == code
+    assert len(calls) == (gone + 1 if code == 0 else gone)
+
+
+def test_covers_ask_for_the_isbn_page_and_keep_the_ppn(store, monkeypatch):
+    _put(store, 1, 60, isbn="9789000000001")
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return _detail(0)
+
+    _stub(monkeypatch, handler)
+    assert scrape.main(["--covers"]) == 0
+    assert calls == ["/catalogus/isbn/9789000000001/a.html"]
+    stored = raw.get(store, "001")
+    assert stored and stored["cover_url"] == _cover(0)

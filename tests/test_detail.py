@@ -104,3 +104,22 @@ def test_jeugd_detail_enrichment():
     codes = {g["name"]: g["code"] for g in r["genres"]}
     assert codes["Natuur & Dieren"] == "2.0"
     assert codes["Wilde dieren"] == "2.6"
+
+
+def test_pages_by_isbn_parse_like_the_old_ones():
+    """The same two titles, captured before and after the December 2026 redesign:
+    main genres became plain text, the labels changed and links carry ISBNs."""
+    for old, new, ppn in (
+            ("ebook_460719149.html", "ebook_isbn_9789465170596.html", "460719149"),
+            ("detail_jeugd_422516414.html", "detail_jeugd_isbn_9789088653728.html", "422516414")):
+        before, after = (parse_detail((FIX / f).read_text(encoding="utf-8"), ppn=ppn)
+                         for f in (old, new))
+        for rec in (before, after):
+            rec["genres"] = sorted((g["code"], g["name"]) for g in rec["genres"])
+            rec["subjects"] = sorted(rec["subjects"])
+        differs = {k for k in before | after if before.get(k) != after.get(k)}
+        assert differs <= {"cover_url", "url", "related_ppns"}
+        assert after["url"] == ("https://www.onlinebibliotheek.nl/catalogus/isbn/"
+                                f"{after['isbn']}/{after['slug']}")
+    assert _parse("ebook_isbn_9789465170596.html")["related_ppns"] == ["9789465170602"]
+    assert _parse("ebook_isbn_9789465170596.html")["ppn"] == "9789465170596"

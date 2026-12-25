@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from obc.listing import NotAResultsPage, max_page, parse_listing, total_results
+from obc.listing import (
+    NotAResultsPage,
+    UnreadableResults,
+    max_page,
+    parse_listing,
+    total_results,
+)
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -88,3 +94,22 @@ def test_extent_first_line_is_not_a_language():
     assert rec["pages"] == 47
     assert rec["publisher"] == "Uitgeverij X"
     assert rec["year"] == 2020
+
+
+def test_a_listing_that_links_by_isbn():
+    # captured 2026-12-25: links are /catalogus/isbn/{isbn}/{slug}, no PPN anywhere
+    html = (FIX / "listing_isbn.html").read_text(encoding="utf-8")
+    recs, _ = parse_listing(html)
+    assert len(recs) == 20
+    assert {r["format"] for r in recs} == {"ebook", "audiobook"}
+    for r in recs:
+        assert r["ppn"] == r["isbn"] and len(r["isbn"]) == 13
+        assert r["url"] == f"https://www.onlinebibliotheek.nl/catalogus/isbn/{r['isbn']}/{r['slug']}"
+        assert r["title"] and r["author"] and r["year"] and r["cover_url"]
+
+
+def test_results_without_a_single_recognised_title_are_an_error():
+    html = ('<title>Zoekresultaten</title><ul class="rich-list">'
+            '<li><a class="image-link" href="/boeken/nieuw-schema/x">t</a></li></ul>')
+    with pytest.raises(UnreadableResults, match="1 resultaten"):
+        parse_listing(html)

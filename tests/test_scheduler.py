@@ -187,15 +187,16 @@ def test_default_cmds_walks_the_listing_before_covers_expire(tmp_path, monkeypat
     fifteen_days_ago = time.time() - 15 * 86400
     os.utime(walk_marker, (fifteen_days_ago, fifteen_days_ago))
     cmds = scheduler._default_cmds()
-    assert cmds[0] == ["scrape", "--browse"]
-    assert ["scrape", "--recent"] in cmds   # the walk alone does not rank recency
+    # after everything else: a refused or hours-long walk must not hold up new titles
+    assert cmds[0] == ["scrape", "--sync"]
+    assert cmds[-2:] == [["normalize"], ["scrape", "--browse"]]
 
     monkeypatch.setenv("OBC_WALK_EVERY_DAYS", "30")
-    assert scheduler._default_cmds()[0] == ["scrape", "--sync"]
+    assert ["scrape", "--browse"] not in scheduler._default_cmds()
 
     # a volume from before the marker existed heals on its first refresh
     walk_marker.unlink()
-    assert scheduler._default_cmds()[0] == ["scrape", "--browse"]
+    assert scheduler._default_cmds()[-1] == ["scrape", "--browse"]
 
 
 def test_covers_are_gated_and_follow_the_harvest_and_details(tmp_path, monkeypatch, walk_marker):
@@ -207,8 +208,8 @@ def test_covers_are_gated_and_follow_the_harvest_and_details(tmp_path, monkeypat
     _seed_store(tmp_path)
     walk_marker.unlink()
     assert scheduler._default_cmds() == [
-        ["scrape", "--browse"], ["scrape", "--details"], ["scrape", "--recent"],
-        ["scrape", "--covers"], ["lists", "update"], ["normalize"],
+        ["scrape", "--sync"], ["scrape", "--details", "--rate", "1"], ["scrape", "--recent"],
+        ["scrape", "--covers"], ["lists", "update"], ["normalize"], ["scrape", "--browse"],
     ]
     monkeypatch.setenv("OBC_COVERS", "0")
     assert ["scrape", "--covers"] not in scheduler._default_cmds()

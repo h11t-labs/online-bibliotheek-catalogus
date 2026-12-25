@@ -90,7 +90,8 @@ def _walk_due() -> bool:
     ``OBC_WALK_EVERY_DAYS`` (default 14), or there has never been one.
 
     A complete walk can detect removals and refresh cover signatures. The
-    detail-based cover pass can refresh signatures if the walk is refused.
+    detail-based cover pass can refresh signatures if the walk is refused, which
+    it has been since November 2026 (searches with a filter answer 429).
     """
     from ..scrape import WALK_MARKER
     days = float(os.environ.get("OBC_WALK_EVERY_DAYS", "14"))
@@ -111,29 +112,27 @@ def _default_cmds() -> list[list[str]]:
     Recency is a cheap bounded scan, refreshed here on the incremental path (a
     ``--full`` harvest already collects it).
 
-    Every couple of weeks the incremental sync gives way to ``--browse``, the
-    full listing walk: it re-signs every cover before the signature expires, and
-    concludes removals, which a sync never can."""
+    Every couple of weeks ``--browse``, the full listing walk, runs as well: it
+    concludes removals, which a sync never can. It comes last, after normalize.
+    It used to replace the sync, so while the library refused it no new title came
+    in either, and at one listing page per ten seconds it takes hours that nothing
+    else should wait for. Its findings are published by the next refresh."""
     seeded = _seeded()
-    if not seeded:
-        harvest = ["scrape", "--full"]
-    elif _walk_due():
-        harvest = ["scrape", "--browse"]
-    else:
-        harvest = ["scrape", "--sync"]
-    cmds = [harvest]
+    cmds = [["scrape", "--sync" if seeded else "--full"]]
     if seeded and _schema_stale():
         # The deploy that renames the tables finds the old DB on the volume, and
         # the site 503s until the shape matches. Rebuilding from the records
         # already there is minutes; waiting out sync -> lists -> normalize is not.
         cmds.insert(0, ["normalize"])
     if os.environ.get("OBC_ENRICH") == "1":
-        cmds.append(["scrape", "--details"])
+        cmds.append(["scrape", "--details", "--rate", "1"])
     if seeded:  # --full already ranks recency; the incremental path must refresh it
         cmds.append(["scrape", "--recent"])
     if seeded and os.environ.get("OBC_COVERS") == "1":
         cmds.append(["scrape", "--covers"])
     cmds += [["lists", "update"], ["normalize"]]
+    if seeded and _walk_due():
+        cmds.append(["scrape", "--browse"])
     return cmds
 
 

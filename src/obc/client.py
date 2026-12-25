@@ -1,18 +1,20 @@
 """Polite HTTP client for onlinebibliotheek.nl.
 
 Provides a rate-limited, retrying fetcher plus :func:`fetch_detail`, which
-downloads and parses a ``/catalogus/{ppn}/{slug}`` page into a record dict.
+downloads and parses a ``/catalogus/…`` page into a record dict.
 
 Etiquette (personal-use scrape): a descriptive User-Agent, ~1 request/second by
 default, exponential backoff on server errors, and on-disk HTML caching so
 re-runs do not re-hit the server.
 
 :func:`get_listing_html` fetches the faceted browse/result pages used by
-:mod:`obc.scrape` for full-catalog enumeration.
+:mod:`obc.scrape` for full-catalog enumeration. Those are rate-limited by the
+site far more strictly than detail pages, so they are spaced out further.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -32,11 +34,14 @@ from .config import (
     USER_AGENT,
 )
 from .detail import parse_detail
+from .util import catalog_url
 
 # Catalog browse: zoekresultaten.catalogus[.N].html?<facets>
 BROWSE_BASE = "https://www.onlinebibliotheek.nl/zoekresultaten.catalogus"
 
-BASE = "https://www.onlinebibliotheek.nl"
+# Seconds between listing pages. Measured December 2026: 10 seconds apart is served,
+# 2 seconds apart answers 429.
+LISTING_INTERVAL_S = 10.0
 
 
 class Blocked(Exception):
@@ -81,6 +86,8 @@ class Client:
     def __init__(self, per_second: float = 1.0, timeout: float = 30.0,
                  cache: bool = True, transport: httpx.BaseTransport | None = None):
         self.limiter = RateLimiter(per_second)
+        interval = float(os.environ.get("OBC_LISTING_INTERVAL_S", LISTING_INTERVAL_S))
+        self.listing_limiter = RateLimiter(1 / interval if interval > 0 else 0)
         self.cache = cache
         # transport is an injection seam for tests (httpx.MockTransport); None uses
         # httpx's real network transport.
@@ -101,7 +108,11 @@ class Client:
     def __exit__(self, *a): self.close()
 
     def _limit_request(self, request: httpx.Request) -> None:
+        # Per request sent, so retries and redirects wait their turn as well. The
+        # listing limiter goes last: its interval counts from the actual send.
         self.limiter.wait()
+        if str(request.url).startswith(BROWSE_BASE):
+            self.listing_limiter.wait()
 
     @retry(
         retry=retry_if_exception_type(
@@ -126,10 +137,12 @@ class Client:
         return r
 
     def get_detail_html(self, ppn: str, slug: str) -> str | None:
+        """The page for a PPN or ISBN, or None when it is not there. Prefer the
+        ISBN: a PPN link still works but costs a redirect."""
         cache_path = HTML_CACHE / f"{ppn}.html"
         if self.cache and cache_path.exists():
             return cache_path.read_text(encoding="utf-8")
-        url = f"{BASE}/catalogus/{ppn}/{slug}.html"
+        url = f"{catalog_url(ppn, slug)}.html"
         r = self._get(url)
         if r.status_code != 200:
             return None
