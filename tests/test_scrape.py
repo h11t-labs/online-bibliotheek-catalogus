@@ -18,7 +18,7 @@ import pytest
 
 from obc import scrape
 from obc.client import Client
-from obc.listing import NotAResultsPage
+from obc.listing import NotAResultsPage, UnreadableResults
 
 
 def _listing_html(rows: list[tuple[str, str]]) -> str:
@@ -111,6 +111,7 @@ def paths(tmp_path, monkeypatch):
     monkeypatch.setattr(scrape, "RECENT_FILE", tmp_path / "recent.json")
     monkeypatch.setattr(scrape, "RAW_DB", tmp_path / "raw.db")
     monkeypatch.setattr(scrape, "WALK_MARKER", tmp_path / "last_walk.json")
+    monkeypatch.setattr(scrape, "SYNC_MARKER", tmp_path / "last_sync.json")
     return tmp_path
 
 
@@ -605,6 +606,7 @@ def test_sync_stops_after_streak_of_unchanged(paths, monkeypatch):
             {"ppn": ppn, "slug": ppn, "title": f"T-{ppn}", "format": "ebook"}),
             encoding="utf-8")
 
+    scrape.SYNC_MARKER.write_text("{}")
     client = _RepeatClient([("11", "s1"), ("22", "s2")])  # unchanged, on every page
     monkeypatch.setattr(scrape, "Client", lambda *a, **k: client)
 
@@ -982,9 +984,9 @@ def test_recent_preserves_old_ranks_when_empty_and_publishes_at_page_limit(paths
         rows = [("002", "b"), ("001", "a")] if request.url.path.endswith("catalogus.html") else []
         return httpx.Response(200, text=_listing_html(rows))
 
-    with Client(cache=False, transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, text=_listing_html([])))) as client:
-        assert scrape.collect_recent(client) == {}
+    empty = httpx.MockTransport(lambda request: httpx.Response(200, text=_listing_html([])))
+    with Client(cache=False, transport=empty) as client, pytest.raises(UnreadableResults):
+        scrape.collect_recent(client)
     assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
     with Client(cache=False, transport=httpx.MockTransport(handler)) as client:
         scrape.collect_recent(client, max_page=1)
@@ -1014,3 +1016,125 @@ def test_genres_only_writes_a_complete_nonempty_result(result, paths, monkeypatc
     assert scrape.main(["--genres", "--formats", "ebook"]) == (1 if result == "blocked" else 0)
     expected = {"001": ["Literatuur & Romans"]} if result == "complete" else {"003": ["genre"]}
     assert json.loads(scrape.GENRES_FILE.read_text()) == expected
+
+
+# --------------------------------------------------------------------------- #
+# listings that link by ISBN (since December 2026)
+# --------------------------------------------------------------------------- #
+KNOWN, GONE, NEW = "9789000000001", "9789000000002", "9789000000003"
+
+
+def _isbn_client(monkeypatch, isbns=(KNOWN, NEW)):
+    """One page linking by ISBN per query, over a store that knows two by PPN."""
+    from obc import raw
+    conn = raw.connect(scrape.RAW_DB)
+    raw.put(conn, {"ppn": "001", "slug": "a", "isbn": KNOWN})
+    raw.put(conn, {"ppn": "002", "slug": "b", "isbn": GONE})
+    conn.close()
+
+    def handler(request):
+        rows = [(f"isbn/{i}", "x") for i in isbns]
+        first = request.url.path.endswith("catalogus.html")
+        return httpx.Response(200, text=_listing_html(rows if first else []))
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+
+
+def _ppns() -> set[str]:
+    from obc import raw
+    conn = raw.connect(scrape.RAW_DB)
+    try:
+        return raw.known_ppns(conn)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("flag", ["--sync", "--browse"])
+def test_an_isbn_link_updates_the_title_stored_by_ppn(flag, paths, monkeypatch):
+    _isbn_client(monkeypatch)
+    assert scrape.main([flag]) == 0
+    assert _ppns() == {"001", "002", NEW}
+    known, new = _stored("001"), _stored(NEW)
+    assert known and known["isbn"] == KNOWN
+    assert new and new["url"].endswith(f"/catalogus/isbn/{NEW}/x")
+
+
+def test_a_walk_by_isbn_only_removes_what_is_really_gone(paths, monkeypatch):
+    _isbn_client(monkeypatch)
+    seen: set[str] = set()
+    with scrape.Client() as client:
+        scrape.browse_all(client, scrape.FORMATS, seen, lambda r: None)
+    assert seen == {"001", NEW}
+    assert scrape.mark_removed(seen) == {"002"}
+
+
+def test_side_files_name_known_titles_by_ppn(paths, monkeypatch):
+    _isbn_client(monkeypatch)
+    for flag in ("--recent", "--genres", "--ereader"):
+        assert scrape.main([flag]) == 0
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"001": 0, NEW: 1}
+    assert set(json.loads(scrape.GENRES_FILE.read_text())) == {"001", NEW}
+    assert set(json.loads(scrape.EREADER_FILE.read_text())) == {"001", NEW}
+
+
+def test_a_live_ppn_wins_when_two_rows_share_an_isbn(paths):
+    from obc import raw
+    conn = raw.connect(scrape.RAW_DB)
+    for ppn in ("001", KNOWN, "003"):
+        raw.put(conn, {"ppn": ppn, "slug": "a", "isbn": KNOWN})
+    raw.mark_removed(conn, ["003"])
+    assert raw.ppn_by_isbn(conn) == {KNOWN: "001"}
+    raw.mark_removed(conn, ["001", KNOWN])
+    raw.put(conn, {"ppn": KNOWN, "slug": "a", "isbn": KNOWN}, live=True)
+    assert raw.ppn_by_isbn(conn) == {KNOWN: KNOWN}
+    conn.close()
+
+
+@pytest.mark.parametrize("args", [["--sync"], ["--recent"], ["--genres"], ["--browse"],
+                                  ["--ereader"]])
+@pytest.mark.parametrize("page", [
+    _listing_html([("nieuw-schema/1", "a")]),
+    '<p class="totalresults">Resultaat 1 - 20 (van 71364)</p>',
+], ids=["unknown links", "no list"])
+def test_a_page_with_unreadable_results_fails_the_pass(args, page, paths, monkeypatch):
+    scrape.RECENT_FILE.write_text('{"003": 0}')
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, text=page)
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    assert scrape.main(args) == 1
+    assert len(calls) == 1
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
+    assert not scrape.WALK_MARKER.exists() and not scrape.SYNC_MARKER.exists()
+
+
+def test_a_sync_after_a_cut_off_one_reads_past_known_titles(paths, monkeypatch):
+    _seed_records(None, [("11", "s1"), ("22", "s2")])
+    client = _RepeatClient([("11", "s1"), ("22", "s2")])
+    monkeypatch.setattr(scrape, "Client", lambda *a, **k: client)
+    scrape.sync(3.0, max_pages=10, streak_stop=3)
+    assert len(client.calls) == 10 and scrape.SYNC_MARKER.exists()
+    client.calls.clear()
+    scrape.sync(3.0, max_pages=10, streak_stop=3)
+    assert len(client.calls) < 10
+
+
+def test_details_fetch_a_new_title_by_isbn(paths, monkeypatch):
+    _seed_records(None, [(NEW, "x")])
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, text='<span class="title">Nieuw</span>')
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    assert scrape.main(["--details"]) == 0
+    assert calls == [f"/catalogus/isbn/{NEW}/x.html"]
+    stored = _stored(NEW)
+    assert stored and stored["title"] == "Nieuw"

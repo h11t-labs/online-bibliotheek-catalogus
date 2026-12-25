@@ -289,3 +289,12 @@ def test_overrides_split_forces_two_works(raw, monkeypatch, tmp_path):
     _write(tmp_path / "work_overrides.json", {"split": [["5", "6"]]})
     _, _, _, work_of = _enrich(raw)
     assert work_of["5"] == "5" and work_of["6"] == "6"
+
+
+def test_cross_links_by_isbn_group_editions():
+    recs = [{"ppn": "001", "title": "De eerste", "author": "A", "format": "audiobook",
+             "isbn": "9789000000001"},
+            {"ppn": "9789000000002", "title": "Iets heel anders", "author": "A",
+             "format": "ebook", "isbn": "9789000000002", "related_ppns": ["9789000000001"]}]
+    work_of = normalize._prepass(recs)[4]
+    assert work_of["001"] == work_of["9789000000002"]

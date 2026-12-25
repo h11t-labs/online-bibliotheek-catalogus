@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import closing
 from datetime import date
@@ -50,14 +51,13 @@ from .config import (
     GENRES_FILE,
     RAW_DB,
     RECENT_FILE,
+    SYNC_MARKER,
     WALK_MARKER,
 )
 from .detail import parse_detail
-from .listing import NotAResultsPage, parse_listing, total_results
+from .listing import NotAResultsPage, UnreadableResults, parse_listing, total_results
 from .log import logger
-from .util import read_json, write_json
-
-_URL_RE = re.compile(r"/catalogus/([0-9xX]+)/([^/?#\s]+)")
+from .util import CATALOG_LINK_RE, is_isbn, read_json, write_json
 
 # The result pager UI caps at 50 links, but deep page URLs work up to ~500
 # pages (a hard 10,000-result cap per query). So we partition only enough to
@@ -135,6 +135,49 @@ def _merge(base: dict, new: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# reading listing pages
+# --------------------------------------------------------------------------- #
+# {isbn: ppn} per client, so it is read once per pass.
+_ids: weakref.WeakKeyDictionary[Client, dict[str, str]] = weakref.WeakKeyDictionary()
+
+
+def _known_ids(client: Client) -> dict[str, str]:
+    if client not in _ids:
+        with closing(_store()) as store:
+            _ids[client] = raw.ppn_by_isbn(store)
+    return _ids[client]
+
+
+def _listing(client: Client, params: dict[str, str],
+             page: int = 1) -> tuple[list[dict], int | None]:
+    """One listing page: its records and the result count it claims.
+
+    Every pass reads listings through here, because this is where the ISBN in the
+    site's links becomes the PPN a title is already stored under. A pass that
+    skipped it would add known titles a second time, and its side-file would
+    match nothing. An ISBN we have never seen stays the title's own key.
+    """
+    html = client.get_listing_html(params, page)
+    recs, _ = parse_listing(html)
+    total = total_results(html)
+    if page == 1 and total and not recs:
+        raise UnreadableResults(f"de site meldt {total} resultaten, geen enkele titel herkend")
+    if any(is_isbn(r["ppn"]) for r in recs):
+        known = _known_ids(client)
+        for r in recs:
+            r["ppn"] = known.get(r["ppn"], r["ppn"])
+    return recs, total
+
+
+def _newest(client: Client, page: int) -> list[dict]:
+    """A page of the whole catalog, most recently licensed first."""
+    recs, _ = _listing(client, {"q": "*", "sorteer": "licentie_datum"}, page)
+    if page == 1 and not recs:
+        raise UnreadableResults("de lijst met nieuwste titels is leeg")
+    return recs
+
+
+# --------------------------------------------------------------------------- #
 # browse enumeration (full catalog via q=*)
 # --------------------------------------------------------------------------- #
 def _paginate(client: Client, params: dict[str, str], on_record,
@@ -144,10 +187,9 @@ def _paginate(client: Client, params: dict[str, str], on_record,
     page 1), which callers check their enumeration against."""
     page, total = 1, None
     while page <= max_page:
-        html = client.get_listing_html(params, page)
+        recs, claimed = _listing(client, params, page)
         if page == 1:
-            total = total_results(html)
-        recs, _ = parse_listing(html)
+            total = claimed
         if not recs:
             break
         for r in recs:
@@ -310,7 +352,7 @@ def _paginate_flat(client: Client, params: dict[str, str], on_record,
     page = 1
     while page <= max_page:
         try:
-            recs, _ = parse_listing(client.get_listing_html(params, page))
+            recs, _ = _listing(client, params, page)
         except (httpx.HTTPError, NotAResultsPage) as e:
             logger.error(f"platte walk gestopt op pagina {page} voor {params}: {e}")
             return False
@@ -359,8 +401,7 @@ def collect_recent(client: Client, max_page: int = 250) -> dict[str, int]:
     n, page = 0, 1
     while page <= max_page:
         try:
-            recs, _ = parse_listing(client.get_listing_html(
-                {"q": "*", "sorteer": "licentie_datum"}, page))
+            recs = _newest(client, page)
         except (httpx.HTTPError, NotAResultsPage) as e:
             logger.error(f"recency-walk gestopt op pagina {page}: {e}")
             return rank
@@ -420,7 +461,7 @@ def enumerate_from_file(path: Path) -> Iterator[tuple[str, str]]:
                 if obj.get("ppn") and obj.get("slug"):
                     yield str(obj["ppn"]), str(obj["slug"])
                 elif obj.get("url"):
-                    m = _URL_RE.search(obj["url"])
+                    m = CATALOG_LINK_RE.search(obj["url"])
                     if m:
                         yield m.group(1), m.group(2)
         return
@@ -428,7 +469,7 @@ def enumerate_from_file(path: Path) -> Iterator[tuple[str, str]]:
         line = line.strip()
         if not line:
             continue
-        m = _URL_RE.search(line)
+        m = CATALOG_LINK_RE.search(line)
         if m:
             yield m.group(1), m.group(2)
         elif "," in line:
@@ -506,7 +547,7 @@ def details(rate: float, limit=None) -> None:
                 # Fetched and parsed in two steps, unlike client.fetch_detail, so the
                 # page can be kept: parsing is what we happen to want from it today,
                 # and re-deriving that later must not cost another 69k requests.
-                html = client.get_detail_html(rec["ppn"], rec["slug"])
+                html = client.get_detail_html(rec.get("isbn") or rec["ppn"], rec["slug"])
                 if not html:
                     continue
                 detail = parse_detail(html, ppn=rec["ppn"])
@@ -533,8 +574,14 @@ def details(rate: float, limit=None) -> None:
         logger.info(f"Fetched {n} detail page(s); {raw.detail_count(store)} stored")
 
 
-# Consecutive pages without any cover after which the cover pass gives up.
+# How long a title that yielded no newer cover is left alone. Short, because most
+# of the first 12,000 turned out to have been a temporary failure.
+COVER_RETRY_DAYS = 3
+# Consecutive pages without any cover, and consecutive missing pages, after which
+# the cover pass gives up. Titles the library dropped sit together, so the second
+# is much larger.
 MAX_BARREN_COVERS = 50
+MAX_MISSING_COVERS = 500
 
 
 def covers(rate: float, limit: int | None = None) -> int:
@@ -546,38 +593,54 @@ def covers(rate: float, limit: int | None = None) -> int:
         return 0
 
     now = time.time()
-    retry_before = now - 14 * 86400
+    retry_before = now - COVER_RETRY_DAYS * 86400
+    fresh_after = (now - 14 * 86400) * 1000
     urgent_before = (now - 45 * 86400) * 1000
     with closing(_store()) as store:
         daily_target = math.ceil(raw.live_count(store) / 42)
-        urgent: list[tuple[int, str, str]] = []
-        top_up: list[tuple[int, str, str]] = []
+        urgent: list[tuple[int, str, str, str]] = []
+        top_up: list[tuple[int, str, str, str]] = []
+        retries: list[tuple[int, str, str, str]] = []
         for row in raw.cover_candidates(store, retry_before):
             signed = _signed_at(row["cover_url"])
-            if not signed or signed < urgent_before:
+            title = (row["ppn"], row["slug"], row["isbn"] or row["ppn"])
+            if signed >= fresh_after:
+                continue
+            if row["attempted"]:
+                retries.append((-(row["year"] or 0), *title))
+            elif signed < urgent_before:
                 # "Nieuwste eerst" orders by publication year.
-                urgent.append((-(row["year"] or 0), row["ppn"], row["slug"]))
-            elif signed < retry_before * 1000:
-                top_up.append((signed, row["ppn"], row["slug"]))
+                urgent.append((-(row["year"] or 0), *title))
+            else:
+                top_up.append((signed, *title))
         urgent.sort()
         top_up.sort()
+        retries.sort()
         todo = urgent[:budget]
         todo += top_up[:max(0, min(daily_target, budget) - len(todo))]
+        # Last, and not counted by the guards below: once everything else is
+        # fresh, these are mostly titles that will never have a cover.
+        first_retry = len(todo) + 1
+        todo += retries[:budget - len(todo)]
 
         logger.info(f"Covers: {len(todo)} titels geselecteerd")
         if not todo:
             return 0
-        failures = barren = refreshed = 0
+        failures = barren = missing = refreshed = 0
         with Client(per_second=min(rate, 1.0) if rate > 0 else 1.0, cache=False) as client:
-            for n, (_, ppn, slug) in enumerate(todo, 1):
+            for n, (_, ppn, slug, page_id) in enumerate(todo, 1):
                 try:
-                    cover = (client.fetch_detail(ppn, slug) or {}).get("cover_url")
+                    html = client.get_detail_html(page_id, slug)
                 except (httpx.TransportError, httpx.HTTPStatusError) as e:
                     failures += 1
                     logger.warning(f"  {ppn}: cover ophalen mislukt ({e})")
                 else:
                     failures = 0
-                    barren = 0 if cover else barren + 1
+                    cover = parse_detail(html, ppn=ppn).get("cover_url") if html else None
+                    if n < first_retry:
+                        missing = missing + 1 if html is None else 0
+                        if html is not None:
+                            barren = 0 if cover else barren + 1
                     # Take the write lock only after the request so another
                     # writer cannot change the record between get and put.
                     with store:
@@ -586,6 +649,7 @@ def covers(rate: float, limit: int | None = None) -> int:
                         if current and not current.get("removed_at") and current.get("slug") == slug:
                             if _signed_at(cover) > _signed_at(current.get("cover_url")):
                                 raw.put(store, _merge(current, {"cover_url": cover}))
+                                raw.clear_cover_attempt(store, ppn)
                                 refreshed += 1
                             else:
                                 raw.note_cover_attempt(store, ppn, time.time())
@@ -597,9 +661,12 @@ def covers(rate: float, limit: int | None = None) -> int:
                 if barren >= MAX_BARREN_COVERS:
                     # Only about 1 in 1000 titles has no cover, so a run like this
                     # is a maintenance page or a redesign. Going on would put the
-                    # whole budget on hold for 14 days.
+                    # whole budget on hold.
                     logger.error(f"Covers: gestopt, {barren} pagina's op rij "
                                  "zonder cover")
+                    return 1
+                if missing >= MAX_MISSING_COVERS:
+                    logger.error(f"Covers: gestopt, {missing} pagina's op rij bestaan niet")
                     return 1
     logger.info(f"Covers: {refreshed} vernieuwd")
     return 0
@@ -639,9 +706,11 @@ def reparse() -> int:
 def harvest_details(pairs: Iterable[tuple[str, str]], rate: float, limit):
     with closing(_store()) as store:
         n = 0
+        known = raw.ppn_by_isbn(store)
         with Client(per_second=rate) as client:
-            for ppn, slug in pairs:
-                html = client.get_detail_html(ppn, slug)
+            for page_id, slug in pairs:
+                ppn = known.get(page_id, page_id)
+                html = client.get_detail_html(page_id, slug)
                 if not html:
                     continue
                 rec = parse_detail(html, ppn=ppn)
@@ -668,14 +737,21 @@ def _sig(rec: dict) -> tuple:
 
 def sync(rate: float, max_pages: int = 300, streak_stop: int = 120) -> None:
     """Pick up new / changed titles cheaply by paging newest-by-license first
-    and stopping once we hit a long run of already-known unchanged records."""
+    and stopping once we hit a long run of already-known unchanged records.
+
+    Known titles only prove that the rest is known too if the previous sync got
+    that far. One that was cut off left a gap behind the titles it did store, so
+    without a ``SYNC_MARKER`` this one reads on past them, up to ``max_pages``."""
+    if not SYNC_MARKER.exists():
+        logger.warning("vorige sync is niet afgerond, deze stopt niet bij bekende titels")
+        streak_stop = sys.maxsize
+    SYNC_MARKER.unlink(missing_ok=True)
     with closing(_store()) as store:
         new = updated = streak = 0
         with Client(per_second=rate) as client:
             page = 1
             while page <= max_pages and streak < streak_stop:
-                recs, _ = parse_listing(client.get_listing_html(
-                    {"q": "*", "sorteer": "licentie_datum"}, page))
+                recs = _newest(client, page)
                 if not recs:
                     break
                 for r in recs:
@@ -696,6 +772,7 @@ def sync(rate: float, max_pages: int = 300, streak_stop: int = 120) -> None:
                         new += 1
                     streak = 0
                 page += 1
+    write_json(SYNC_MARKER, {"at": time.strftime("%Y-%m-%dT%H:%M:%S")})
     logger.info(f"sync: +{new} new, {updated} updated (scanned {page - 1} pages)")
 
 
@@ -797,6 +874,9 @@ def main(argv: list[str] | None = None) -> int:
             walk(formats, args.rate, side_passes=not args.browse)
     except Blocked as e:
         logger.error(f"Scrape gestopt: de bibliotheek weigert het verzoek ({e})")
+        return 1
+    except (UnreadableResults, NotAResultsPage) as e:
+        logger.error(f"Scrape gestopt: de zoekpagina is niet te lezen ({e})")
         return 1
     return 0
 

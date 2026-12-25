@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -41,3 +42,20 @@ def write_json(path: str | Path, data: Any, *, indent: int | None = None) -> Non
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+# A catalog page: /catalogus/{ppn}/{slug} until December 2026, since then
+# /catalogus/isbn/{isbn}/{slug}. Group 1 is the id in either form.
+CATALOG_LINK_RE = re.compile(r"/catalogus/(?:isbn/)?([0-9xX]+)/([^/?#\"\s]+)")
+_ISBN_RE = re.compile(r"97[89][0-9]{10}")
+
+
+def is_isbn(ident: str) -> bool:
+    """Whether a catalog id is an ISBN-13 rather than a PPN (nine or ten characters)."""
+    return _ISBN_RE.fullmatch(ident) is not None
+
+
+def catalog_url(ident: str, slug: str | None) -> str:
+    """The library's page for a PPN or ISBN."""
+    prefix = "isbn/" if is_isbn(ident) else ""
+    return f"https://www.onlinebibliotheek.nl/catalogus/{prefix}{ident}/{slug or ''}".rstrip("/")

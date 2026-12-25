@@ -1,6 +1,7 @@
 """Everything the harvest knows, in one file: ``data/raw/raw.db``.
 
-One row per PPN, holding two different kinds of thing and keeping them apart:
+One row per title, keyed by PPN (or by ISBN for titles added since the library
+stopped publishing PPNs in December 2026), holding two different kinds of thing and keeping them apart:
 
 * ``detail_html`` — the detail page **as the library served it**. The source.
 * ``record`` — what the parser understood of it, merged with the browse row.
@@ -32,6 +33,7 @@ import datetime
 import gzip
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -222,18 +224,36 @@ def live_count(conn: sqlite3.Connection) -> int:
         "SELECT COUNT(*) FROM records WHERE removed_at IS NULL").fetchone()[0]
 
 
+def ppn_by_isbn(conn: sqlite3.Connection) -> dict[str, str]:
+    """``{isbn: ppn}`` for every known title, removed ones included.
+
+    The site now links by ISBN, while titles from before that are stored (and
+    addressed on our own site) by PPN. A title first seen since then has no PPN
+    at all and is stored under its ISBN. If two rows share an ISBN, a live row
+    beats a removed one and a PPN beats an ISBN key.
+    """
+    return {re.sub(r"\D", "", isbn): ppn for ppn, isbn in conn.execute(
+        "SELECT ppn, json_extract(record, '$.isbn') AS isbn FROM records "
+        "WHERE isbn IS NOT NULL ORDER BY removed_at IS NULL, length(ppn) DESC")}
+
+
 def cover_candidates(conn: sqlite3.Connection, retry_before: float) -> Iterator[sqlite3.Row]:
-    """Stream only the fields needed to select live titles for cover refresh."""
-    conn.execute("DELETE FROM cover_attempts WHERE attempted_at <= ?", (retry_before,))
-    conn.commit()
+    """Stream only the fields needed to select live titles for cover refresh.
+
+    ``attempted`` marks a title whose last attempt gave no newer cover; it is
+    left out until that attempt is older than ``retry_before``.
+    """
     yield from conn.execute(
         """
         SELECT r.ppn, json_extract(r.record, '$.slug') AS slug,
                CAST(json_extract(r.record, '$.year') AS INTEGER) AS year,
-               json_extract(r.record, '$.cover_url') AS cover_url
+               json_extract(r.record, '$.cover_url') AS cover_url,
+               json_extract(r.record, '$.isbn') AS isbn,
+               a.ppn IS NOT NULL AS attempted
         FROM records r LEFT JOIN cover_attempts a ON a.ppn = r.ppn
-        WHERE r.removed_at IS NULL AND a.ppn IS NULL AND slug <> ''
-        """
+        WHERE r.removed_at IS NULL AND slug <> ''
+          AND (a.ppn IS NULL OR a.attempted_at <= ?)
+        """, (retry_before,),
     )
 
 
@@ -243,6 +263,10 @@ def note_cover_attempt(conn: sqlite3.Connection, ppn: str, attempted_at: float) 
         "ON CONFLICT(ppn) DO UPDATE SET attempted_at = excluded.attempted_at",
         (ppn, attempted_at),
     )
+
+
+def clear_cover_attempt(conn: sqlite3.Connection, ppn: str) -> None:
+    conn.execute("DELETE FROM cover_attempts WHERE ppn = ?", (ppn,))
 
 
 def mark_removed(conn: sqlite3.Connection, ppns: Iterable[str]) -> int:

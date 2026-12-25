@@ -110,3 +110,27 @@ def test_transport_errors_retry_with_exponential_backoff(monkeypatch):
           pytest.raises(httpx.ConnectError, match="offline")):
         c.get_listing_html({})
     assert sleeps == [2, 4, 8, 16]
+
+
+def test_listing_pages_are_spaced_further_apart_than_other_requests(monkeypatch):
+    monkeypatch.setenv("OBC_LISTING_INTERVAL_S", "10")
+    now, times = 0.0, []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def handler(request):
+        times.append((request.url.path, now))
+        return httpx.Response(200, text="<title>Zoekresultaten</title>")
+
+    monkeypatch.setattr("obc.client.time.sleep", sleep)
+    monkeypatch.setattr("obc.client.time.monotonic", lambda: now)
+    with client.Client(per_second=1, cache=False,
+                       transport=httpx.MockTransport(handler)) as c:
+        c.get_listing_html({"q": "*"})
+        c.get_detail_html("9789000000001", "a")
+        c.get_listing_html({"q": "*"}, 2)
+    assert times == [("/zoekresultaten.catalogus.html", 0),
+                     ("/catalogus/isbn/9789000000001/a.html", 1),
+                     ("/zoekresultaten.catalogus.2.html", 10)]

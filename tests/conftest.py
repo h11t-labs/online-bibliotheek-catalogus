@@ -23,6 +23,12 @@ def _build_catalog(path) -> None:
     conn.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_listing_interval(monkeypatch):
+    """The site's pace for listing pages would add ten seconds per page."""
+    monkeypatch.setenv("OBC_LISTING_INTERVAL_S", "0")
+
+
 @pytest.fixture(scope="session")
 def catalog_db(tmp_path_factory):
     """Path to a freshly built fixture catalog (one per test session)."""
