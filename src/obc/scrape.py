@@ -750,14 +750,15 @@ def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
     (and at least ``min_pages``), and only then starts counting known titles."""
     state = read_json(SYNC_MARKER, default={}) or {}
     floor = 0 if state.get("finished_at") else max(min_pages, state.get("cut_off_at", 0))
+    shifted = floor
     if floor:
         logger.warning(f"vorige sync is niet afgerond, deze leest minstens {floor} pagina's")
     with closing(_store()) as store:
         new = updated = streak = 0
         with Client(per_second=rate) as client:
             page = 1
-            while page <= PAGE_CAP and (page <= floor or streak < streak_stop):
-                write_json(SYNC_MARKER, {"cut_off_at": max(page, floor)})
+            while page <= PAGE_CAP and (page <= shifted or streak < streak_stop):
+                write_json(SYNC_MARKER, {"cut_off_at": max(page, shifted)})
                 recs = _newest(client, page)
                 if not recs:
                     break
@@ -778,7 +779,9 @@ def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
                         raw.put(store, r, live=True)
                         new += 1
                     streak = 0
-                if page <= floor:
+                # Titles added since the cut pushed what it missed further down.
+                if page <= shifted:
+                    shifted = floor + math.ceil(new / len(recs)) if floor else 0
                     streak = 0
                 page += 1
     if page > PAGE_CAP:

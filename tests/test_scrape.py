@@ -1134,7 +1134,8 @@ def test_a_sync_after_a_cut_off_one_reads_past_known_titles(paths, monkeypatch):
 @pytest.mark.parametrize("cut_off", [4, 9])
 def test_a_cut_off_sync_is_made_up_for_by_the_next(cut_off, paths, monkeypatch):
     # One title per page. Page 1 to 10 are new, the rest was known already. After
-    # the cut, two more arrive on top, so what was missed sits two pages deeper.
+    # the cut, six more arrive on top (more than the streak that stops a sync), so
+    # what was missed sits six pages deeper.
     titles, refuse, calls = [f"{p:03}" for p in range(1, 31)], True, []
 
     def handler(request):
@@ -1153,7 +1154,7 @@ def test_a_cut_off_sync_is_made_up_for_by_the_next(cut_off, paths, monkeypatch):
     assert not _sync_finished() and _stored(titles[cut_off - 1]) is None
     refuse = False
     calls.clear()
-    titles[:0] = ["101", "102"]
+    titles[:0] = [f"10{i}" for i in range(6)]
     scrape.sync(0, min_pages=4, streak_stop=3)
     assert _sync_finished() and _ppns() == set(titles)
     assert len(calls) < len(titles)
