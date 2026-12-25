@@ -151,5 +151,7 @@ def test_a_retried_listing_page_waits_its_turn(monkeypatch):
     monkeypatch.setattr("obc.client.time.sleep", sleep)
     monkeypatch.setattr("obc.client.time.monotonic", lambda: now)
     with client.Client(per_second=1, cache=False, transport=httpx.MockTransport(handler)) as c:
+        c.get_detail_html("001", "a")
+        times.clear()
         c.get_listing_html({"q": "*"})
-    assert times == [0, 10]
+    assert len(times) == 2 and times[1] - times[0] == 10

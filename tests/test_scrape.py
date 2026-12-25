@@ -19,6 +19,7 @@ import pytest
 from obc import scrape
 from obc.client import Client
 from obc.listing import NotAResultsPage, UnreadableResults
+from obc.util import read_json
 
 
 def _listing_html(rows: list[tuple[str, str]]) -> str:
@@ -608,7 +609,7 @@ def test_sync_stops_after_streak_of_unchanged(paths, monkeypatch):
             {"ppn": ppn, "slug": ppn, "title": f"T-{ppn}", "format": "ebook"}),
             encoding="utf-8")
 
-    scrape.SYNC_MARKER.write_text("{}")
+    scrape.SYNC_MARKER.write_text('{"finished_at": "x"}')
     client = _RepeatClient([("11", "s1"), ("22", "s2")])  # unchanged, on every page
     monkeypatch.setattr(scrape, "Client", lambda *a, **k: client)
 
@@ -1043,6 +1044,10 @@ def _isbn_client(monkeypatch, isbns=(KNOWN, NEW)):
         per_second=0, cache=False, transport=httpx.MockTransport(handler)))
 
 
+def _sync_finished() -> bool:
+    return "finished_at" in (read_json(scrape.SYNC_MARKER) or {})
+
+
 def _ppns() -> set[str]:
     from obc import raw
     conn = raw.connect(scrape.RAW_DB)
@@ -1112,7 +1117,7 @@ def test_a_page_with_unreadable_results_fails_the_pass(args, page, paths, monkey
     assert scrape.main(args) == 1
     assert len(calls) == 1
     assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
-    assert not scrape.WALK_MARKER.exists() and not scrape.SYNC_MARKER.exists()
+    assert not scrape.WALK_MARKER.exists() and not _sync_finished()
 
 
 def test_a_sync_after_a_cut_off_one_reads_past_known_titles(paths, monkeypatch):
@@ -1120,33 +1125,38 @@ def test_a_sync_after_a_cut_off_one_reads_past_known_titles(paths, monkeypatch):
     client = _RepeatClient([("11", "s1"), ("22", "s2")])
     monkeypatch.setattr(scrape, "Client", lambda *a, **k: client)
     scrape.sync(3.0, min_pages=10, streak_stop=3)
-    assert len(client.calls) == 10 and scrape.SYNC_MARKER.exists()
+    assert len(client.calls) == 12 and _sync_finished()
     client.calls.clear()
     scrape.sync(3.0, min_pages=10, streak_stop=3)
     assert len(client.calls) < 10
 
 
-def test_a_cut_off_sync_is_made_up_for_by_the_next(paths, monkeypatch):
-    refuse, calls = True, []
+@pytest.mark.parametrize("cut_off", [4, 9])
+def test_a_cut_off_sync_is_made_up_for_by_the_next(cut_off, paths, monkeypatch):
+    # One title per page. Page 1 to 10 are new, the rest was known already. After
+    # the cut, two more arrive on top, so what was missed sits two pages deeper.
+    titles, refuse, calls = [f"{p:03}" for p in range(1, 31)], True, []
 
     def handler(request):
-        page = len(calls) + 1
-        calls.append(page)
-        if refuse and page == 4:
+        calls.append(request)
+        page = len(calls)
+        if refuse and page == cut_off:
             return httpx.Response(429)
-        # one title per page: the gap (4 to 6) is deeper than min_pages
-        return httpx.Response(200, text=_listing_html([(f"{page:03}", "a")] if page < 20 else []))
+        rows = [(titles[page - 1], "a")] if page <= len(titles) else []
+        return httpx.Response(200, text=_listing_html(rows))
 
     monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
         per_second=0, cache=False, transport=httpx.MockTransport(handler)))
-    _seed_records(None, [(f"{p:03}", "a") for p in range(7, 20)])
-    scrape.SYNC_MARKER.write_text("{}")
+    _seed_records(None, [(p, "a") for p in titles[10:]])
+    scrape.SYNC_MARKER.write_text('{"finished_at": "x"}')
     assert scrape.main(["--sync"]) == 1
-    assert not scrape.SYNC_MARKER.exists() and _stored("004") is None
+    assert not _sync_finished() and _stored(titles[cut_off - 1]) is None
     refuse = False
     calls.clear()
+    titles[:0] = ["101", "102"]
     scrape.sync(0, min_pages=4, streak_stop=3)
-    assert scrape.SYNC_MARKER.exists() and _ppns() >= {"004", "005", "006"}
+    assert _sync_finished() and _ppns() == set(titles)
+    assert len(calls) < len(titles)
 
 
 def test_unreadable_results_further_on_publish_nothing(paths, monkeypatch):
@@ -1161,14 +1171,14 @@ def test_unreadable_results_further_on_publish_nothing(paths, monkeypatch):
         per_second=0, cache=False, transport=httpx.MockTransport(handler)))
     assert scrape.main(["--recent"]) == 1 and scrape.main(["--sync"]) == 1
     assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
-    assert not scrape.SYNC_MARKER.exists()
+    assert not _sync_finished()
 
 
 def test_importing_a_known_isbn_keeps_what_was_stored(paths, monkeypatch):
     from obc import raw
     conn = raw.connect(scrape.RAW_DB)
     raw.put(conn, {"ppn": "001", "slug": "a", "isbn": KNOWN, "source": "listing",
-                   "cover_url": _cover(2_000)})
+                   "url": "https://x/isbn", "cover_url": _cover(2_000)})
     conn.close()
     html = f'<span class="title">Titel</span><img class="representative" src="{_cover(1_000)}">'
     monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
@@ -1179,7 +1189,8 @@ def test_importing_a_known_isbn_keeps_what_was_stored(paths, monkeypatch):
     assert scrape.main(["--from-file", str(urls)]) == 0
     stored = _stored("001")
     assert stored and stored["title"] == "Titel" and stored["source"] == "listing"
-    assert stored["cover_url"] == _cover(2_000) and _ppns() == {"001"}
+    assert stored["cover_url"] == _cover(2_000) and stored["url"] == "https://x/isbn"
+    assert _ppns() == {"001"}
 
 
 def test_details_fetch_a_new_title_by_isbn(paths, monkeypatch):

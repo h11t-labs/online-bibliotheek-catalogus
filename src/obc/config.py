@@ -34,6 +34,6 @@ CHECKPOINT = DATA_DIR / "checkpoint.json"
 # A complete listing walk re-signs covers and can detect removals. The refresh
 # schedules the next walk from this file's age (see web/scheduler.py).
 WALK_MARKER = RAW_DIR / "last_walk.json"
-# Written when an incremental sync ran to its end (see scrape.sync).
+# How far the last incremental sync got, or that it finished (see scrape.sync).
 SYNC_MARKER = RAW_DIR / "last_sync.json"
 DEFAULT_DB = Path(os.environ.get("OBC_DB", DATA_DIR / "catalog.db"))

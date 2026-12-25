@@ -108,7 +108,11 @@ class Client:
     def __exit__(self, *a): self.close()
 
     def _limit_request(self, request: httpx.Request) -> None:
+        # Per request sent, so retries and redirects wait their turn as well. The
+        # listing limiter goes last: its interval counts from the actual send.
         self.limiter.wait()
+        if str(request.url).startswith(BROWSE_BASE):
+            self.listing_limiter.wait()
 
     @retry(
         retry=retry_if_exception_type(
@@ -117,9 +121,7 @@ class Client:
         stop=stop_after_attempt(5),
         reraise=True,
     )
-    def _get(self, url: str, limiter: RateLimiter | None = None) -> httpx.Response:
-        if limiter:   # in here, so a retry waits its turn as well
-            limiter.wait()
+    def _get(self, url: str) -> httpx.Response:
         r = self._http.get(url)
         if r.status_code == 429:
             retry_after = r.headers.get("Retry-After", "").strip()
@@ -158,7 +160,7 @@ class Client:
         "cell complete" and ends in everything unseen being marked removed."""
         sel = "" if page <= 1 else f".{page}"
         url = f"{BROWSE_BASE}{sel}.html?{urlencode(params)}"
-        r = self._get(url, self.listing_limiter)
+        r = self._get(url)
         r.raise_for_status()
         return r.text
 

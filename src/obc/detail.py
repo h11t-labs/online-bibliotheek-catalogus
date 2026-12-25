@@ -119,7 +119,8 @@ def parse_detail(html: str, ppn: str | None = None) -> dict[str, Any]:
     rec: dict[str, Any] = {
         "ppn": ppn,
         "slug": slug,
-        "url": catalog_url(page_id or ppn, slug),
+        # without a canonical link there is no address to report, only a guess
+        "url": catalog_url(page_id or ppn, slug) if slug else None,
     }
     # No made-up fallback when the page has no cover: leibniz refuses any URL
     # without a signature (400), and a truthy dead URL here would be merged over

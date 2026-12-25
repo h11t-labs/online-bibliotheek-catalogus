@@ -746,18 +746,18 @@ def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
 
     Known titles only prove that the rest is known too if the previous sync got
     that far. One that was cut off left a gap behind the titles it did store, so
-    without a ``SYNC_MARKER`` this one reads at least ``min_pages`` before a run
-    of known titles may stop it."""
-    if SYNC_MARKER.exists():
-        min_pages = 0
-    else:
-        logger.warning(f"vorige sync is niet afgerond, deze leest minstens {min_pages} pagina's")
-    SYNC_MARKER.unlink(missing_ok=True)
+    ``SYNC_MARKER`` records how far it got. The next one reads at least to there
+    (and at least ``min_pages``), and only then starts counting known titles."""
+    state = read_json(SYNC_MARKER, default={}) or {}
+    floor = 0 if state.get("finished_at") else max(min_pages, state.get("cut_off_at", 0))
+    if floor:
+        logger.warning(f"vorige sync is niet afgerond, deze leest minstens {floor} pagina's")
     with closing(_store()) as store:
         new = updated = streak = 0
         with Client(per_second=rate) as client:
             page = 1
-            while page <= PAGE_CAP and (page <= min_pages or streak < streak_stop):
+            while page <= PAGE_CAP and (page <= floor or streak < streak_stop):
+                write_json(SYNC_MARKER, {"cut_off_at": max(page, floor)})
                 recs = _newest(client, page)
                 if not recs:
                     break
@@ -778,10 +778,12 @@ def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
                         raw.put(store, r, live=True)
                         new += 1
                     streak = 0
+                if page <= floor:
+                    streak = 0
                 page += 1
     if page > PAGE_CAP:
         logger.error(f"sync: gestopt op pagina {PAGE_CAP}, oudere nieuwe titels kunnen ontbreken")
-    write_json(SYNC_MARKER, {"at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    write_json(SYNC_MARKER, {"finished_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
     logger.info(f"sync: +{new} new, {updated} updated (scanned {page - 1} pages)")
 
 
