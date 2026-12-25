@@ -117,7 +117,9 @@ class Client:
         stop=stop_after_attempt(5),
         reraise=True,
     )
-    def _get(self, url: str) -> httpx.Response:
+    def _get(self, url: str, limiter: RateLimiter | None = None) -> httpx.Response:
+        if limiter:   # in here, so a retry waits its turn as well
+            limiter.wait()
         r = self._http.get(url)
         if r.status_code == 429:
             retry_after = r.headers.get("Retry-After", "").strip()
@@ -156,8 +158,7 @@ class Client:
         "cell complete" and ends in everything unseen being marked removed."""
         sel = "" if page <= 1 else f".{page}"
         url = f"{BROWSE_BASE}{sel}.html?{urlencode(params)}"
-        self.listing_limiter.wait()
-        r = self._get(url)
+        r = self._get(url, self.listing_limiter)
         r.raise_for_status()
         return r.text
 

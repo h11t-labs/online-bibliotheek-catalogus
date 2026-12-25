@@ -240,7 +240,7 @@ def ppn_by_isbn(conn: sqlite3.Connection) -> dict[str, str]:
 def cover_candidates(conn: sqlite3.Connection, retry_before: float) -> Iterator[sqlite3.Row]:
     """Stream only the fields needed to select live titles for cover refresh.
 
-    ``attempted`` marks a title whose last attempt gave no newer cover; it is
+    ``attempted_at`` is set for a title whose last attempt gave no newer cover; it is
     left out until that attempt is older than ``retry_before``.
     """
     yield from conn.execute(
@@ -249,7 +249,7 @@ def cover_candidates(conn: sqlite3.Connection, retry_before: float) -> Iterator[
                CAST(json_extract(r.record, '$.year') AS INTEGER) AS year,
                json_extract(r.record, '$.cover_url') AS cover_url,
                json_extract(r.record, '$.isbn') AS isbn,
-               a.ppn IS NOT NULL AS attempted
+               a.attempted_at
         FROM records r LEFT JOIN cover_attempts a ON a.ppn = r.ppn
         WHERE r.removed_at IS NULL AND slug <> ''
           AND (a.ppn IS NULL OR a.attempted_at <= ?)

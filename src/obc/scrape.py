@@ -160,7 +160,7 @@ def _listing(client: Client, params: dict[str, str],
     html = client.get_listing_html(params, page)
     recs, _ = parse_listing(html)
     total = total_results(html)
-    if page == 1 and total and not recs:
+    if total and not recs:   # the page past the last one claims no count
         raise UnreadableResults(f"de site meldt {total} resultaten, geen enkele titel herkend")
     if any(is_isbn(r["ppn"]) for r in recs):
         known = _known_ids(client)
@@ -600,14 +600,15 @@ def covers(rate: float, limit: int | None = None) -> int:
         daily_target = math.ceil(raw.live_count(store) / 42)
         urgent: list[tuple[int, str, str, str]] = []
         top_up: list[tuple[int, str, str, str]] = []
-        retries: list[tuple[int, str, str, str]] = []
+        retries: list[tuple[float, str, str, str]] = []
         for row in raw.cover_candidates(store, retry_before):
             signed = _signed_at(row["cover_url"])
             title = (row["ppn"], row["slug"], row["isbn"] or row["ppn"])
             if signed >= fresh_after:
                 continue
-            if row["attempted"]:
-                retries.append((-(row["year"] or 0), *title))
+            if row["attempted_at"] is not None:
+                # longest ago first, so a small budget gets round to all of them
+                retries.append((row["attempted_at"], *title))
             elif signed < urgent_before:
                 # "Nieuwste eerst" orders by publication year.
                 urgent.append((-(row["year"] or 0), *title))
@@ -616,7 +617,7 @@ def covers(rate: float, limit: int | None = None) -> int:
         urgent.sort()
         top_up.sort()
         retries.sort()
-        todo = urgent[:budget]
+        todo: list[tuple[float, str, str, str]] = [*urgent[:budget]]
         todo += top_up[:max(0, min(daily_target, budget) - len(todo))]
         # Last, and not counted by the guards below: once everything else is
         # fresh, these are mostly titles that will never have a cover.
@@ -715,7 +716,11 @@ def harvest_details(pairs: Iterable[tuple[str, str]], rate: float, limit):
                     continue
                 rec = parse_detail(html, ppn=ppn)
                 if rec:
-                    raw.put(store, rec)
+                    old = raw.get(store, ppn)
+                    merged = _merge(old, rec) if old else rec
+                    if rec.get("ereader") is not None:
+                        merged["ereader"] = rec["ereader"]
+                    raw.put(store, merged)
                     raw.put_detail(store, ppn, html)
                     n += 1
                     if n % 50 == 0:
@@ -735,22 +740,24 @@ def _sig(rec: dict) -> tuple:
     return tuple(rec.get(f) for f in _SIG_FIELDS)
 
 
-def sync(rate: float, max_pages: int = 300, streak_stop: int = 120) -> None:
+def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
     """Pick up new / changed titles cheaply by paging newest-by-license first
     and stopping once we hit a long run of already-known unchanged records.
 
     Known titles only prove that the rest is known too if the previous sync got
     that far. One that was cut off left a gap behind the titles it did store, so
-    without a ``SYNC_MARKER`` this one reads on past them, up to ``max_pages``."""
-    if not SYNC_MARKER.exists():
-        logger.warning("vorige sync is niet afgerond, deze stopt niet bij bekende titels")
-        streak_stop = sys.maxsize
+    without a ``SYNC_MARKER`` this one reads at least ``min_pages`` before a run
+    of known titles may stop it."""
+    if SYNC_MARKER.exists():
+        min_pages = 0
+    else:
+        logger.warning(f"vorige sync is niet afgerond, deze leest minstens {min_pages} pagina's")
     SYNC_MARKER.unlink(missing_ok=True)
     with closing(_store()) as store:
         new = updated = streak = 0
         with Client(per_second=rate) as client:
             page = 1
-            while page <= max_pages and streak < streak_stop:
+            while page <= PAGE_CAP and (page <= min_pages or streak < streak_stop):
                 recs = _newest(client, page)
                 if not recs:
                     break
@@ -772,6 +779,8 @@ def sync(rate: float, max_pages: int = 300, streak_stop: int = 120) -> None:
                         new += 1
                     streak = 0
                 page += 1
+    if page > PAGE_CAP:
+        logger.error(f"sync: gestopt op pagina {PAGE_CAP}, oudere nieuwe titels kunnen ontbreken")
     write_json(SYNC_MARKER, {"at": time.strftime("%Y-%m-%dT%H:%M:%S")})
     logger.info(f"sync: +{new} new, {updated} updated (scanned {page - 1} pages)")
 

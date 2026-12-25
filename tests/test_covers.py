@@ -289,6 +289,22 @@ def test_retries_come_last_and_never_stop_the_pass(store, monkeypatch):
     assert "001" not in held and "002" in held   # a success ends the hold
 
 
+def test_a_small_budget_gets_round_to_every_retry(store, monkeypatch):
+    for ppn, days in ((1, 4), (2, 5), (3, 6)):
+        _put(store, ppn, 60, year=2030 - ppn)
+        raw.note_cover_attempt(store, f"{ppn:03}", NOW - days * DAY)
+    store.commit()
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path.split("/")[2])
+        return httpx.Response(404)
+
+    _stub(monkeypatch, handler)
+    assert scrape.main(["--covers", "--limit", "2"]) == 0
+    assert calls == ["003", "002"]
+
+
 @pytest.mark.parametrize(("gone", "code"), [(60, 0), (scrape.MAX_MISSING_COVERS, 1)])
 def test_dropped_titles_only_stop_the_pass_in_bulk(store, monkeypatch, gone, code):
     for ppn in range(gone + 1):

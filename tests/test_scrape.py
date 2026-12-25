@@ -332,6 +332,8 @@ def test_a_broken_listing_page_leaves_the_cell_open(paths):
 
 
 def _total_html(rows, total):
+    if not rows:   # past the last page the site states no count
+        return _listing_html([])
     return (f'<p class="totalresults">Resultaat 1 - {len(rows)} '
             f'<span class="additional">(van {total})</span></p>'
             + _listing_html(rows))
@@ -610,9 +612,9 @@ def test_sync_stops_after_streak_of_unchanged(paths, monkeypatch):
     client = _RepeatClient([("11", "s1"), ("22", "s2")])  # unchanged, on every page
     monkeypatch.setattr(scrape, "Client", lambda *a, **k: client)
 
-    scrape.sync(3.0, max_pages=50, streak_stop=3)
+    scrape.sync(3.0, streak_stop=3)
 
-    # It halts on the unchanged streak, not on max_pages or an empty page: only a
+    # It halts on the unchanged streak, not on the page cap or an empty page: only a
     # couple of pages are fetched even though the client would serve them forever.
     assert len(client.calls) <= 3
 
@@ -1117,11 +1119,67 @@ def test_a_sync_after_a_cut_off_one_reads_past_known_titles(paths, monkeypatch):
     _seed_records(None, [("11", "s1"), ("22", "s2")])
     client = _RepeatClient([("11", "s1"), ("22", "s2")])
     monkeypatch.setattr(scrape, "Client", lambda *a, **k: client)
-    scrape.sync(3.0, max_pages=10, streak_stop=3)
+    scrape.sync(3.0, min_pages=10, streak_stop=3)
     assert len(client.calls) == 10 and scrape.SYNC_MARKER.exists()
     client.calls.clear()
-    scrape.sync(3.0, max_pages=10, streak_stop=3)
+    scrape.sync(3.0, min_pages=10, streak_stop=3)
     assert len(client.calls) < 10
+
+
+def test_a_cut_off_sync_is_made_up_for_by_the_next(paths, monkeypatch):
+    refuse, calls = True, []
+
+    def handler(request):
+        page = len(calls) + 1
+        calls.append(page)
+        if refuse and page == 4:
+            return httpx.Response(429)
+        # one title per page: the gap (4 to 6) is deeper than min_pages
+        return httpx.Response(200, text=_listing_html([(f"{page:03}", "a")] if page < 20 else []))
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    _seed_records(None, [(f"{p:03}", "a") for p in range(7, 20)])
+    scrape.SYNC_MARKER.write_text("{}")
+    assert scrape.main(["--sync"]) == 1
+    assert not scrape.SYNC_MARKER.exists() and _stored("004") is None
+    refuse = False
+    calls.clear()
+    scrape.sync(0, min_pages=4, streak_stop=3)
+    assert scrape.SYNC_MARKER.exists() and _ppns() >= {"004", "005", "006"}
+
+
+def test_unreadable_results_further_on_publish_nothing(paths, monkeypatch):
+    scrape.RECENT_FILE.write_text('{"003": 0}')
+
+    def handler(request):
+        if request.url.path.endswith("catalogus.html"):
+            return httpx.Response(200, text=_listing_html([("001", "a")]))
+        return httpx.Response(200, text='<p class="totalresults">Resultaat 21 - 40 (van 90)</p>')
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    assert scrape.main(["--recent"]) == 1 and scrape.main(["--sync"]) == 1
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
+    assert not scrape.SYNC_MARKER.exists()
+
+
+def test_importing_a_known_isbn_keeps_what_was_stored(paths, monkeypatch):
+    from obc import raw
+    conn = raw.connect(scrape.RAW_DB)
+    raw.put(conn, {"ppn": "001", "slug": "a", "isbn": KNOWN, "source": "listing",
+                   "cover_url": _cover(2_000)})
+    conn.close()
+    html = f'<span class="title">Titel</span><img class="representative" src="{_cover(1_000)}">'
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False,
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text=html))))
+    urls = paths / "urls.txt"
+    urls.write_text(f"https://www.onlinebibliotheek.nl/catalogus/isbn/{KNOWN}/a\n")
+    assert scrape.main(["--from-file", str(urls)]) == 0
+    stored = _stored("001")
+    assert stored and stored["title"] == "Titel" and stored["source"] == "listing"
+    assert stored["cover_url"] == _cover(2_000) and _ppns() == {"001"}
 
 
 def test_details_fetch_a_new_title_by_isbn(paths, monkeypatch):

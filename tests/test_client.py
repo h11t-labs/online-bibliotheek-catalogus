@@ -134,3 +134,22 @@ def test_listing_pages_are_spaced_further_apart_than_other_requests(monkeypatch)
     assert times == [("/zoekresultaten.catalogus.html", 0),
                      ("/catalogus/isbn/9789000000001/a.html", 1),
                      ("/zoekresultaten.catalogus.2.html", 10)]
+
+
+def test_a_retried_listing_page_waits_its_turn(monkeypatch):
+    monkeypatch.setenv("OBC_LISTING_INTERVAL_S", "10")
+    now, times = 0.0, []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def handler(request):
+        times.append(now)
+        return httpx.Response(500 if len(times) == 1 else 200, text="ok")
+
+    monkeypatch.setattr("obc.client.time.sleep", sleep)
+    monkeypatch.setattr("obc.client.time.monotonic", lambda: now)
+    with client.Client(per_second=1, cache=False, transport=httpx.MockTransport(handler)) as c:
+        c.get_listing_html({"q": "*"})
+    assert times == [0, 10]

@@ -76,7 +76,8 @@ network. The bearer-token-protected endpoint returns 202 while the app runs the
 refresh in a background thread. On a seeded volume it runs `scrape --sync`, the
 enabled detail pass, `scrape --recent`, the enabled cover pass, `lists update`, and
 `normalize`. If a complete listing walk is due, `scrape --browse` runs last, and the
-next refresh publishes what it found.
+next refresh publishes what it found. A complete walk takes many hours; a refresh
+that is triggered while it runs is skipped (409).
 
 The library links titles by ISBN since December 2026. A title we already knew keeps
 its PPN as key; a new one is stored under its ISBN. A results page without a single
