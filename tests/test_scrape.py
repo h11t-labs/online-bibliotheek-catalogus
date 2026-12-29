@@ -9,6 +9,7 @@ the next run would then enumerate nothing and wipe the catalog.
 from __future__ import annotations
 
 import json
+import re
 import runpy
 import sys
 from datetime import date
@@ -906,7 +907,7 @@ def test_the_genre_pass_survives_a_broken_page(paths):
     assert got == []          # returned, did not raise
 
 
-def test_the_recency_pass_keeps_what_it_had_when_a_page_breaks(paths):
+def test_the_recency_pass_fails_and_keeps_the_old_ranking_when_a_page_breaks(paths):
     class HalfBrokenClient(FakeClient):
         def get_listing_html(self, params, page=1):
             if page > 1:
@@ -914,8 +915,8 @@ def test_the_recency_pass_keeps_what_it_had_when_a_page_breaks(paths):
             return _listing_html([("001", "a"), ("002", "b")])
 
     scrape.RECENT_FILE.write_text('{"003": 0}')
-    rank = scrape.collect_recent(HalfBrokenClient())
-    assert set(rank) == {"001", "002"}
+    with pytest.raises(NotAResultsPage):
+        scrape.collect_recent(HalfBrokenClient())
     assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
 
 
@@ -1158,6 +1159,75 @@ def test_a_cut_off_sync_is_made_up_for_by_the_next(cut_off, paths, monkeypatch):
     scrape.sync(0, min_pages=4, streak_stop=3)
     assert _sync_finished() and _ppns() == set(titles)
     assert len(calls) < len(titles)
+
+
+def _newest_list_of(pages, monkeypatch, status=404):
+    """One title per page, and ``status`` for every page after the last."""
+    calls = []
+
+    def handler(request):
+        m = re.search(r"catalogus\.(\d+)\.html", request.url.path)
+        page = int(m[1]) if m else 1
+        calls.append(page)
+        if page > pages:
+            return httpx.Response(status)
+        return httpx.Response(200, text=_listing_html([(f"{page:03}", "a")]))
+
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(handler)))
+    return calls
+
+
+def test_a_404_after_the_last_page_ends_the_newest_list(paths, monkeypatch):
+    # The live failure: the site stopped serving pages after 50. Every sync failed
+    # there, and the ranking was thrown away without the step counting as failed.
+    scrape.SYNC_MARKER.write_text('{"cut_off_at": 359}')
+    calls = _newest_list_of(50, monkeypatch)
+    warnings = []
+    sink = scrape.logger.add(warnings.append, level="WARNING")
+    try:
+        assert scrape.main(["--sync"]) == 0
+    finally:
+        scrape.logger.remove(sink)
+    assert any("eindigt na pagina 50" in w for w in warnings)
+    assert calls == list(range(1, 52)) and _sync_finished()
+    assert _ppns() == {f"{p:03}" for p in range(1, 51)}
+    assert scrape.main(["--recent"]) == 0
+    ranks = json.loads(scrape.RECENT_FILE.read_text())
+    assert ranks == {f"{p:03}": p - 1 for p in range(1, 51)}
+
+
+@pytest.mark.parametrize(("pages", "status"), [(0, 404), (24, 404), (50, 410)])
+def test_any_other_missing_page_fails_the_newest_passes(pages, status, paths, monkeypatch):
+    scrape.RECENT_FILE.write_text('{"003": 0}')
+    _newest_list_of(pages, monkeypatch, status)
+    assert scrape.main(["--recent"]) == 1 and scrape.main(["--sync"]) == 1
+    assert json.loads(scrape.RECENT_FILE.read_text()) == {"003": 0}
+    assert not _sync_finished()
+
+
+def test_the_newest_list_may_end_right_after_the_minimum(paths, monkeypatch):
+    _newest_list_of(25, monkeypatch)
+    assert scrape.main(["--recent"]) == 0
+    assert len(json.loads(scrape.RECENT_FILE.read_text())) == 25
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(404), httpx.Response(429),
+    httpx.Response(200, text='<p class="totalresults">Resultaat 1 - 20 (van 90)</p>'),
+    httpx.Response(200, text="<p>onderhoud</p>"),
+], ids=["missing", "refused", "unreadable", "no results page"])
+def test_a_full_walk_survives_a_failing_recency_pass(response, paths, monkeypatch):
+    monkeypatch.setattr(scrape, "browse_all",
+                        lambda *a, **k: scrape.BrowseResult(True, True))
+    for name in ("collect_ereader", "collect_genres"):
+        monkeypatch.setattr(scrape, name, lambda client: None)
+    removed = []
+    monkeypatch.setattr(scrape, "mark_removed", removed.append)
+    monkeypatch.setattr(scrape, "Client", lambda **kw: Client(
+        per_second=0, cache=False, transport=httpx.MockTransport(lambda request: response)))
+    assert scrape.main(["--full"]) == 0
+    assert removed == [set()]
 
 
 def test_unreadable_results_further_on_publish_nothing(paths, monkeypatch):

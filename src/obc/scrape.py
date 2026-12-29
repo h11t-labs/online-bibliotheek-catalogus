@@ -63,6 +63,9 @@ from .util import CATALOG_LINK_RE, is_isbn, read_json, write_json
 # pages (a hard 10,000-result cap per query). So we partition only enough to
 # keep each query under that cap.
 PAGE_CAP = 500
+# The newest-first list is shorter: since December 2026 the site serves about 50
+# pages of it and answers 404 after that. A 404 before this page is a failure.
+NEWEST_MIN_PAGES = 25
 FORMATS = {"ebook": "E-book", "audiobook": "Digitaal_luisterboek"}
 # Every record has a `type` and a `taal` (these facets sum exactly to the total),
 # so (type x taal) is an exhaustive partition. Only Dutch exceeds 10k.
@@ -170,8 +173,14 @@ def _listing(client: Client, params: dict[str, str],
 
 
 def _newest(client: Client, page: int) -> list[dict]:
-    """A page of the whole catalog, most recently licensed first."""
-    recs, _ = _listing(client, {"q": "*", "sorteer": "licentie_datum"}, page)
+    """A page of the whole catalog, most recently licensed first. Empty past the
+    last page, which the site may also answer with a 404."""
+    try:
+        recs, _ = _listing(client, {"q": "*", "sorteer": "licentie_datum"}, page)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404 and page > NEWEST_MIN_PAGES:
+            return []
+        raise
     if page == 1 and not recs:
         raise UnreadableResults("de lijst met nieuwste titels is leeg")
     return recs
@@ -396,15 +405,13 @@ def collect_genres(client: Client) -> dict[str, list[str]]:
 
 def collect_recent(client: Client, max_page: int = 250) -> dict[str, int]:
     """Rank the most recently licensed titles (newest first) for a
-    'Recent toegevoegd' sort. Writes ppn -> rank (0 = newest) to RECENT_FILE."""
+    'Recent toegevoegd' sort. Writes ppn -> rank (0 = newest) to RECENT_FILE.
+
+    Raises when a page fails, which leaves the previous ranking in place."""
     rank: dict[str, int] = {}
     n, page = 0, 1
     while page <= max_page:
-        try:
-            recs = _newest(client, page)
-        except (httpx.HTTPError, NotAResultsPage) as e:
-            logger.error(f"recency-walk gestopt op pagina {page}: {e}")
-            return rank
+        recs = _newest(client, page)
         if not recs:
             break
         for r in recs:
@@ -761,6 +768,10 @@ def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
                 write_json(SYNC_MARKER, {"cut_off_at": max(page, shifted)})
                 recs = _newest(client, page)
                 if not recs:
+                    # Nothing further can be read, so this sync is as finished as
+                    # it can be: failing would only repeat the same scan tomorrow.
+                    logger.warning(f"sync: de lijst eindigt na pagina {page - 1}, oudere "
+                                   "nieuwe titels kunnen ontbreken")
                     break
                 for r in recs:
                     old = raw.get(store, r["ppn"])
@@ -892,6 +903,9 @@ def main(argv: list[str] | None = None) -> int:
     except (UnreadableResults, NotAResultsPage) as e:
         logger.error(f"Scrape gestopt: de zoekpagina is niet te lezen ({e})")
         return 1
+    except httpx.HTTPError as e:
+        logger.error(f"Scrape gestopt: ophalen mislukt ({e})")
+        return 1
     return 0
 
 
@@ -938,7 +952,11 @@ def walk(formats: list[str], rate: float, *, side_passes: bool = True) -> None:
             if side_passes:
                 collect_ereader(client)
                 collect_genres(client)
-                collect_recent(client)
+                try:
+                    collect_recent(client)
+                except (httpx.HTTPError, Blocked, NotAResultsPage, UnreadableResults) as e:
+                    # not worth losing the finished walk over
+                    logger.error(f"volgorde van nieuwste titels niet bijgewerkt: {e}")
     whole = set(formats) == set(FORMATS)
     # Ways this run's `seen` can fail to be (provably) the whole catalog,
     # each of which would mark good records removed: a resumed run skipped

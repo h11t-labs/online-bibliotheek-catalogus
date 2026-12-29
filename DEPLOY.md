@@ -81,7 +81,9 @@ that is triggered while it runs is skipped (409).
 
 The library links titles by ISBN since December 2026. A title we already knew keeps
 its PPN as key; a new one is stored under its ISBN. A results page without a single
-recognised title fails the step. Filtered searches, which `--browse`, `--genres` and
+recognised title fails the step. The newest-first list ends after about 50 pages, so a
+title that more than 1,000 newer ones have pushed down is out of reach for
+`scrape --sync`. Filtered searches, which `--browse`, `--genres` and
 `--ereader` depend on, were still refused with a 429 on 2026-12-25, so removed titles
 are not detected and `scrape --browse` shows up under `failed`.
 
