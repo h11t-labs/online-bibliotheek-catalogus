@@ -162,7 +162,9 @@ under the cap and paginate fully, while Dutch (the only >10k language) is split 
 
 Refresh: the catalog sorts by `licentie_datum`, so new/relicensed titles appear
 first. `--sync` pages newest-first and stops after a long run of already-known
-unchanged titles (usually a few pages). It can't see removals; a completed
+unchanged titles (usually a few pages). The site serves about 50 pages of that list
+(1,000 titles) since December 2026 and answers 404 after them, which `--sync` and
+`--recent` read as its end. A sync can't see removals; a completed
 `--full` stamps `removed_at` on titles no longer present (the UI hides them).
 That check is skipped when the run resumed from an interrupted one or was
 narrowed with `--formats`, because neither has seen the whole catalog — and
