@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.9](https://github.com/h11t-labs/online-bibliotheek-catalogus/compare/v3.0.8...v3.0.9) (2026-12-30)
+
+
+### Bug Fixes
+
+* **scrape:** hide titles whose page is gone from the library ([#69](https://github.com/h11t-labs/online-bibliotheek-catalogus/issues/69)) ([4e6b8cc](https://github.com/h11t-labs/online-bibliotheek-catalogus/commit/4e6b8ccd670b7754df82814f9a1ee216a9793f1a))
+
 ## [3.0.8](https://github.com/h11t-labs/online-bibliotheek-catalogus/compare/v3.0.7...v3.0.8) (2026-12-29)
 
 
