@@ -186,6 +186,11 @@ over 14 days old. The pass keeps only newer signatures and waits three days
 before revisiting a title that yielded no newer cover. `--limit` can reduce
 the number of titles selected for one run.
 
+The pass also hides titles that left the library. A title gets `removed_at` when its
+detail page was missing three times in a row over at least six days, while the site did
+serve a sample of titles with a recent cover. More than 5% of the catalog at once is
+refused (`OBC_REMOVAL_MAX_FRAC`). A title comes back when a listing shows it again.
+
 | Variable | Default | Purpose |
 |---|---|---|
 | `OBC_COVERS` | Off | Set to `1` to run `--covers` during refreshes on seeded volumes |

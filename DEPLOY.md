@@ -84,8 +84,9 @@ its PPN as key; a new one is stored under its ISBN. A results page without a sin
 recognised title fails the step. The newest-first list ends after about 50 pages, so a
 title that more than 1,000 newer ones have pushed down is out of reach for
 `scrape --sync`. Filtered searches, which `--browse`, `--genres` and
-`--ereader` depend on, were still refused with a 429 on 2026-12-25, so removed titles
-are not detected and `scrape --browse` shows up under `failed`.
+`--ereader` depend on, were still refused with a 429 on 2026-12-25, so `scrape --browse`
+shows up under `failed`. Titles that left the library are found by the cover pass
+instead: it hides a title whose page stayed missing for at least six days.
 
 Cover signatures expire after 56–66 days. With `OBC_COVERS=1`, the seeded
 pipeline runs `obc scrape --covers` to renew them from detail pages at a maximum

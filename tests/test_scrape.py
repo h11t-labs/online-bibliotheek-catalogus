@@ -601,6 +601,39 @@ def test_sync_writes_new_and_merge_preserves_old_fields(paths, monkeypatch):
     assert _stored("009")["title"] == "Onbekend"
 
 
+def test_an_unchanged_title_in_the_sync_listing_is_not_missing(paths, monkeypatch):
+    from obc import raw
+    _seed_records(None, [("11", "s1")])
+    conn = raw.connect(scrape.RAW_DB)
+    raw.note_page_miss(conn, "11", 0)
+    conn.commit()
+    monkeypatch.setattr(scrape, "Client", lambda *a, **k: _RepeatClient([("11", "s1")]))
+    scrape.sync(3.0, min_pages=1, streak_stop=1)
+    assert raw.long_missing(conn, 1, 1) == set()
+    conn.close()
+
+
+def test_a_title_hidden_while_the_sync_reads_its_listing_comes_back(paths, monkeypatch):
+    # The cover pass can stamp a title between the sync's read and its next step.
+    from obc import raw
+    _seed_records(None, [("11", "s1")])
+    real = raw.get
+
+    def get_then_hide(conn, ppn):
+        rec = real(conn, ppn)
+        other = raw.connect(scrape.RAW_DB)
+        raw.mark_removed(other, [ppn])
+        other.close()
+        return rec
+
+    monkeypatch.setattr(raw, "get", get_then_hide)
+    monkeypatch.setattr(scrape, "Client", lambda *a, **k: _RepeatClient([("11", "s1")]))
+    scrape.sync(3.0, min_pages=1, streak_stop=1)
+    monkeypatch.setattr(raw, "get", real)
+    stored = _stored("11")
+    assert stored and not stored.get("removed_at")
+
+
 def test_sync_stops_after_streak_of_unchanged(paths, monkeypatch):
     records = paths / "records"
     records.mkdir(parents=True, exist_ok=True)
