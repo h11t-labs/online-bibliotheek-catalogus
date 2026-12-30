@@ -136,14 +136,17 @@ class Client:
             r.raise_for_status()
         return r
 
+    def get_detail_page(self, page_id: str, slug: str) -> httpx.Response:
+        """The answer for a detail page, uncached, for callers that need its status."""
+        return self._get(f"{catalog_url(page_id, slug)}.html")
+
     def get_detail_html(self, ppn: str, slug: str) -> str | None:
         """The page for a PPN or ISBN, or None when it is not there. Prefer the
         ISBN: a PPN link still works but costs a redirect."""
         cache_path = HTML_CACHE / f"{ppn}.html"
         if self.cache and cache_path.exists():
             return cache_path.read_text(encoding="utf-8")
-        url = f"{catalog_url(ppn, slug)}.html"
-        r = self._get(url)
+        r = self.get_detail_page(ppn, slug)
         if r.status_code != 200:
             return None
         html = r.text

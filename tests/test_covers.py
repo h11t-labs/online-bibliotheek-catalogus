@@ -333,3 +333,150 @@ def test_covers_ask_for_the_isbn_page_and_keep_the_ppn(store, monkeypatch):
     assert calls == ["/catalogus/isbn/9789000000001/a.html"]
     stored = raw.get(store, "001")
     assert stored and stored["cover_url"] == _cover(0)
+
+
+# --------------------------------------------------------------------------- #
+# titles that left the library
+# --------------------------------------------------------------------------- #
+def _run_on(monkeypatch, day: float) -> int:
+    monkeypatch.setattr(time, "time", lambda: NOW + day * DAY)
+    return scrape.main(["--covers"])
+
+
+def _removed(store) -> set[str]:
+    return {r[0] for r in store.execute("SELECT ppn FROM records WHERE removed_at IS NOT NULL")}
+
+
+def _site(store, monkeypatch, missing: set[str]):
+    """Titles 1 and 2 have an old cover, 100 to 104 a fresh one. ``missing`` answers
+    404 and may change between runs."""
+    _put(store, 1, 60)
+    _put(store, 2, 60)
+    for ppn in range(100, 105):
+        _put(store, ppn, 0)
+
+    def handler(request):
+        ppn = request.url.path.split("/")[2]
+        return httpx.Response(404) if ppn in missing else _detail(0)
+
+    _stub(monkeypatch, handler)
+
+
+def test_a_title_missing_three_times_over_six_days_is_hidden(store, monkeypatch):
+    _site(store, monkeypatch, {"001"})
+    assert _run_on(monkeypatch, 0) == 0 and _run_on(monkeypatch, 3) == 0
+    assert _removed(store) == set()
+    assert _run_on(monkeypatch, 6) == 0
+    assert _removed(store) == {"001"}
+    # once it is listed again it starts from zero
+    rec = raw.get(store, "001")
+    assert rec
+    raw.put(store, rec, live=True)
+    assert _run_on(monkeypatch, 9) == 0
+    assert _removed(store) == set()
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+def test_only_a_missing_page_counts_and_anything_else_starts_over(store, monkeypatch, status):
+    _site(store, monkeypatch, set())
+    answers = {0: 404, 3: status, 6: 404, 9: 410, 12: 404}
+    for day, answer in answers.items():
+        _stub(monkeypatch, lambda request, answer=answer, day=day: (
+            httpx.Response(answer) if "/001/" in request.url.path else _detail(-day)))
+        assert _run_on(monkeypatch, day) == (1 if answer in (403, 429) else 0)
+        assert _removed(store) == ({"001"} if day == 12 else set())
+
+
+def test_overlapping_passes_count_one_miss(store):
+    for at in (NOW, NOW + 6 * DAY, NOW + 6 * DAY + 60):
+        raw.note_page_miss(store, "001", at)
+    assert raw.long_missing(store, 3, NOW + DAY) == set()
+    raw.note_page_miss(store, "001", NOW + 7 * DAY)
+    assert raw.long_missing(store, 3, NOW + DAY) == {"001"}
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_a_title_listed_during_the_control_stays(store, monkeypatch, changed):
+    _site(store, monkeypatch, {"001"})
+    assert _run_on(monkeypatch, 0) == 0 and _run_on(monkeypatch, 3) == 0
+
+    def handler(request):
+        ppn = request.url.path.split("/")[2]
+        if ppn == "001":
+            return httpx.Response(404)
+        if ppn >= "100":
+            rec = raw.get(store, "001")
+            assert rec
+            raw.put(store, {**rec, "slug": "b" if changed else "a"}, live=True)
+        return _detail(0)
+
+    _stub(monkeypatch, handler)
+    assert _run_on(monkeypatch, 6) == 0
+    assert _removed(store) == set()
+
+
+@pytest.mark.parametrize(("lost", "code"), [(2, 0), (3, 1)])
+def test_the_control_tolerates_one_in_ten(store, monkeypatch, lost, code):
+    _put(store, 1, 60)
+    for ppn in range(100, 100 + scrape.CONTROL_TITLES):
+        _put(store, ppn, 0)
+    missing = {"001"} | {f"{ppn}" for ppn in range(100, 100 + lost)}
+    _stub(monkeypatch, lambda request: (
+        httpx.Response(404) if request.url.path.split("/")[2] in missing else _detail(0)))
+    assert _run_on(monkeypatch, 0) == 0 and _run_on(monkeypatch, 3) == 0
+    assert _run_on(monkeypatch, 6) == code
+    assert _removed(store) == ({"001"} if code == 0 else set())
+
+
+def test_misses_close_together_or_interrupted_do_not_count(store, monkeypatch):
+    missing = {"001", "002"}
+    _site(store, monkeypatch, missing)
+    monkeypatch.setattr(scrape, "COVER_RETRY_DAYS", 1)
+    for day in (0, 1, 2, 5.9):
+        assert _run_on(monkeypatch, day) == 0
+    assert _removed(store) == set()
+    store.execute("UPDATE records SET record = json_set(record, '$.cover_url', ?)"
+                  " WHERE ppn = '002'", (_cover(60),))
+    store.commit()
+    missing.discard("002")
+    real, page = scrape.parse_detail, {}
+    # 002 is served again, though without a newer cover, so it stays a candidate
+    monkeypatch.setattr(scrape, "parse_detail", lambda html, ppn: (
+        page if ppn == "002" else real(html, ppn=ppn)))
+    assert _run_on(monkeypatch, 7) == 0
+    assert _removed(store) == {"001"}
+    missing.add("002")
+    assert _run_on(monkeypatch, 8) == 0 and _run_on(monkeypatch, 9) == 0
+    assert _removed(store) == {"001"}
+
+
+@pytest.mark.parametrize("answer", [404, 500, 200])
+def test_nothing_is_hidden_when_the_site_loses_known_titles_too(store, monkeypatch, answer):
+    _site(store, monkeypatch, {"001"})
+    assert _run_on(monkeypatch, 0) == 0 and _run_on(monkeypatch, 3) == 0
+    _stub(monkeypatch, lambda request: httpx.Response(
+        404 if "/001/" in request.url.path else answer))
+    assert _run_on(monkeypatch, 6) == 1
+    assert _removed(store) == set()
+
+
+def test_nothing_is_hidden_without_a_title_to_compare_with(store, monkeypatch):
+    _put(store, 1, 60)
+    _stub(monkeypatch, lambda request: httpx.Response(404))
+    for day in (0, 3, 6):
+        assert _run_on(monkeypatch, day) == 0
+    assert _removed(store) == set()
+
+
+def test_an_implausible_number_of_gone_titles_is_refused(store, monkeypatch):
+    gone = {f"{ppn:03}" for ppn in range(1, 61)}
+    for ppn in range(1, 1001):
+        _put(store, ppn, 60 if ppn <= 60 else 0)
+    _stub(monkeypatch, lambda request: (
+        httpx.Response(404) if request.url.path.split("/")[2] in gone else _detail(0)))
+    for day in (0, 3, 6):
+        assert _run_on(monkeypatch, day) == 0
+    assert _removed(store) == set()
+    monkeypatch.setenv("OBC_REMOVAL_MAX_FRAC", "0.1")
+    assert _run_on(monkeypatch, 9) == 0
+    assert _removed(store) == gone

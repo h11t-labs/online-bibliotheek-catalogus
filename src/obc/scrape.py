@@ -27,7 +27,9 @@ import argparse
 import json
 import math
 import os
+import random
 import re
+import sqlite3
 import sys
 import time
 import weakref
@@ -589,10 +591,34 @@ COVER_RETRY_DAYS = 3
 # is much larger.
 MAX_BARREN_COVERS = 50
 MAX_MISSING_COVERS = 500
+# A title is taken to have left the library when its page was missing this many times
+# in a row, over at least this many days, while the site did serve CONTROL_TITLES
+# others. The attempts are COVER_RETRY_DAYS apart.
+GONE_MISSES = 3
+GONE_DAYS = 6
+CONTROL_TITLES = 20
+
+
+def _site_serves(client: Client, titles: list[tuple[str, str, str]]) -> bool:
+    """Whether the site still shows titles it showed recently. If not, a missing page
+    says something about the site and nothing about the title."""
+    served = 0
+    for ppn, slug, page_id in titles:
+        try:
+            html = client.get_detail_html(page_id, slug)
+        except (httpx.TransportError, httpx.HTTPStatusError):
+            continue
+        if html and parse_detail(html, ppn=ppn).get("cover_url"):
+            served += 1
+    # Not all of them: one of these can be gone as well.
+    return bool(titles) and served >= 0.9 * len(titles)
 
 
 def covers(rate: float, limit: int | None = None) -> int:
-    """Refresh signed covers from detail pages without keeping the HTML."""
+    """Refresh signed covers from detail pages without keeping the HTML.
+
+    Also hides titles whose page is gone for good (see ``GONE_MISSES``). The full
+    listing walk used to find those, but the site refuses it."""
     budget = int(os.environ.get("OBC_COVER_BUDGET", DEFAULT_COVER_BUDGET))
     if limit is not None:
         budget = min(budget, limit)
@@ -604,7 +630,11 @@ def covers(rate: float, limit: int | None = None) -> int:
     fresh_after = (now - 14 * 86400) * 1000
     urgent_before = (now - 45 * 86400) * 1000
     with closing(_store()) as store:
-        daily_target = math.ceil(raw.live_count(store) / 42)
+        live = raw.live_count(store)
+        daily_target = math.ceil(live / 42)
+        control: list[tuple[str, str, str]] = []   # random sample of the fresh titles
+        n_fresh = 0
+        missed: set[str] = set()
         urgent: list[tuple[int, str, str, str]] = []
         top_up: list[tuple[int, str, str, str]] = []
         retries: list[tuple[float, str, str, str]] = []
@@ -612,6 +642,11 @@ def covers(rate: float, limit: int | None = None) -> int:
             signed = _signed_at(row["cover_url"])
             title = (row["ppn"], row["slug"], row["isbn"] or row["ppn"])
             if signed >= fresh_after:
+                n_fresh += 1
+                if len(control) < CONTROL_TITLES:
+                    control.append(title)
+                elif (i := random.randrange(n_fresh)) < CONTROL_TITLES:
+                    control[i] = title
                 continue
             if row["attempted_at"] is not None:
                 # longest ago first, so a small budget gets round to all of them
@@ -638,12 +673,17 @@ def covers(rate: float, limit: int | None = None) -> int:
         with Client(per_second=min(rate, 1.0) if rate > 0 else 1.0, cache=False) as client:
             for n, (_, ppn, slug, page_id) in enumerate(todo, 1):
                 try:
-                    html = client.get_detail_html(page_id, slug)
+                    page = client.get_detail_page(page_id, slug)
+                except Blocked:
+                    raw.clear_page_misses(store, ppn)
+                    raise
                 except (httpx.TransportError, httpx.HTTPStatusError) as e:
                     failures += 1
+                    raw.clear_page_misses(store, ppn)
                     logger.warning(f"  {ppn}: cover ophalen mislukt ({e})")
                 else:
                     failures = 0
+                    html = page.text if page.status_code == 200 else None
                     cover = parse_detail(html, ppn=ppn).get("cover_url") if html else None
                     if n < first_retry:
                         missing = missing + 1 if html is None else 0
@@ -655,6 +695,11 @@ def covers(rate: float, limit: int | None = None) -> int:
                         store.execute("BEGIN IMMEDIATE")
                         current = raw.get(store, ppn)
                         if current and not current.get("removed_at") and current.get("slug") == slug:
+                            if page.status_code in (404, 410):
+                                raw.note_page_miss(store, ppn, now)
+                                missed.add(ppn)
+                            else:
+                                raw.clear_page_misses(store, ppn)
                             if _signed_at(cover) > _signed_at(current.get("cover_url")):
                                 raw.put(store, _merge(current, {"cover_url": cover}))
                                 raw.clear_cover_attempt(store, ppn)
@@ -676,6 +721,21 @@ def covers(rate: float, limit: int | None = None) -> int:
                 if missing >= MAX_MISSING_COVERS:
                     logger.error(f"Covers: gestopt, {missing} pagina's op rij bestaan niet")
                     return 1
+            gone = missed & raw.long_missing(store, GONE_MISSES, now - GONE_DAYS * 86400)
+            if gone and not control:
+                logger.warning(f"{len(gone)} titels lijken verdwenen, maar er is geen recente "
+                               "titel om de site mee te controleren")
+            elif gone and not _site_serves(client, control):
+                logger.error(f"{len(gone)} titels lijken verdwenen, maar de site toont ook "
+                             "bekende titels niet")
+                return 1
+            elif gone:
+                with store:
+                    store.execute("BEGIN IMMEDIATE")
+                    # Again, under the lock: another pass may have seen one since.
+                    gone &= raw.long_missing(store, GONE_MISSES, now - GONE_DAYS * 86400)
+                    if _stamp_removed(store, gone, live):
+                        logger.info(f"{len(gone)} verdwenen titels verborgen")
     logger.info(f"Covers: {refreshed} vernieuwd")
     return 0
 
@@ -782,6 +842,7 @@ def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
                         # the unchanged streak would treat the ghost as evidence to
                         # stop looking; put(live=True) clears the stamp instead.
                         if _sig(old) == _sig(merged) and not old.get("removed_at"):
+                            raw.note_listed(store, r["ppn"])
                             streak += 1
                             continue
                         raw.put(store, merged, live=True)
@@ -801,6 +862,25 @@ def sync(rate: float, min_pages: int = 300, streak_stop: int = 120) -> None:
     logger.info(f"sync: +{new} new, {updated} updated (scanned {page - 1} pages)")
 
 
+def _stamp_removed(store: sqlite3.Connection, missing: set[str], live: int,
+                   max_frac: float | None = None) -> bool:
+    """Mark titles removed, unless there are implausibly many. Real removals are a
+    trickle, and a large batch is a fault until a human says otherwise
+    (``OBC_REMOVAL_MAX_FRAC``)."""
+    if max_frac is None:
+        max_frac = float(os.environ.get("OBC_REMOVAL_MAX_FRAC", "0.05"))
+    if live >= 1000 and len(missing) > max_frac * live:
+        sample = ", ".join(sorted(missing)[:5])
+        logger.error(
+            f"weiger {len(missing)} van {live} live records als verwijderd "
+            f"te stempelen (>{max_frac:.0%}; o.a. {sample}) — dat is een "
+            "enumeratie-gat, geen massaverwijdering; zet OBC_REMOVAL_MAX_FRAC "
+            "hoger als het echt zo is")
+        return False
+    raw.mark_removed(store, missing)
+    return True
+
+
 def mark_removed(seen: set[str], max_frac: float | None = None) -> set[str]:
     """Stamp ``removed_at`` on records the catalog no longer lists (the UI hides them).
 
@@ -810,29 +890,19 @@ def mark_removed(seen: set[str], max_frac: float | None = None) -> set[str]:
     precisely what a leftover checkpoint used to cause.
 
     The completeness gate upstream can still be fooled (a soft-200 that parses as
-    an empty page, a facet value missing from LANGS), so this end refuses
-    implausible volumes too: real removals are a trickle, and a large batch is an
-    enumeration hole until a human says otherwise (``OBC_REMOVAL_MAX_FRAC``).
+    an empty page, a facet value missing from LANGS), so :func:`_stamp_removed`
+    refuses implausible volumes too.
     """
-    if max_frac is None:
-        max_frac = float(os.environ.get("OBC_REMOVAL_MAX_FRAC", "0.05"))
     store = _store()
     # Fresh candidates against currently-live rows: measured against *all* known
     # rows, every historical removal counts again each run, and once history
     # crosses the threshold no new removal would ever be stamped.
     live = raw.live_ppns(store)
     missing = live - seen
-    if len(live) >= 1000 and len(missing) > max_frac * len(live):
-        sample = ", ".join(sorted(missing)[:5])
-        logger.error(
-            f"weiger {len(missing)} van {len(live)} live records als verwijderd "
-            f"te stempelen (>{max_frac:.0%}; o.a. {sample}) — dat is een "
-            "enumeratie-gat, geen massaverwijdering; zet OBC_REMOVAL_MAX_FRAC "
-            "hoger als het echt zo is")
-        store.close()
-        return set()
-    raw.mark_removed(store, missing)
+    stamped = _stamp_removed(store, missing, len(live), max_frac)
     store.close()
+    if not stamped:
+        return set()
     logger.info(f"{len(seen)} live, {len(missing)} newly marked removed")
     return missing
 

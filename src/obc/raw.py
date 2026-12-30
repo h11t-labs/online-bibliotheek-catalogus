@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS cover_attempts (
     ppn         TEXT PRIMARY KEY,
     attempted_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS page_misses (
+    ppn         TEXT PRIMARY KEY,
+    misses      INTEGER NOT NULL,
+    first_at    REAL NOT NULL,
+    last_at     REAL NOT NULL
+);
 """
 
 # Columns that belong to the row rather than to the record, folded into the dict
@@ -125,6 +131,8 @@ def put(conn: sqlite3.Connection, rec: dict, *, live: bool = False) -> bool:
     the record forever. Offline passes (reparse) and detail fetches must not set
     it — they walk stored pages, including those of genuinely removed titles.
     """
+    if live:
+        clear_page_misses(conn, rec["ppn"])
     ppn, blob, now = rec["ppn"], _body(rec), _now()
     row = conn.execute("SELECT record, removed_at FROM records WHERE ppn = ?",
                        (ppn,)).fetchone()
@@ -267,6 +275,42 @@ def note_cover_attempt(conn: sqlite3.Connection, ppn: str, attempted_at: float) 
 
 def clear_cover_attempt(conn: sqlite3.Connection, ppn: str) -> None:
     conn.execute("DELETE FROM cover_attempts WHERE ppn = ?", (ppn,))
+
+
+def note_page_miss(conn: sqlite3.Connection, ppn: str, at: float) -> None:
+    """Count a detail page that does not exist, at most once a day: two passes that
+    overlap see the same outage, not two."""
+    conn.execute(
+        "INSERT INTO page_misses (ppn, misses, first_at, last_at) VALUES (?, 1, ?, ?) "
+        "ON CONFLICT(ppn) DO UPDATE SET misses = misses + 1, last_at = excluded.last_at "
+        "WHERE excluded.last_at - last_at >= 86400", (ppn, at, at))
+
+
+def clear_page_misses(conn: sqlite3.Connection, ppn: str) -> None:
+    """The title was seen, or its page answered something else: start from zero.
+    Commits only when there was something to clear, and joins an open transaction."""
+    if conn.execute("SELECT 1 FROM page_misses WHERE ppn = ?", (ppn,)).fetchone():
+        outer = conn.in_transaction
+        conn.execute("DELETE FROM page_misses WHERE ppn = ?", (ppn,))
+        if not outer:
+            conn.commit()
+
+
+def note_listed(conn: sqlite3.Connection, ppn: str) -> None:
+    """A listing shows this title, unchanged. The misses go first: once they are gone
+    no other pass can mark it removed, so a stamp found after that is an old one."""
+    clear_page_misses(conn, ppn)
+    if conn.execute("SELECT 1 FROM records WHERE ppn = ? AND removed_at IS NOT NULL",
+                    (ppn,)).fetchone():
+        conn.execute("UPDATE records SET removed_at = NULL WHERE ppn = ?", (ppn,))
+        conn.commit()
+
+
+def long_missing(conn: sqlite3.Connection, misses: int, first_before: float) -> set[str]:
+    """Titles whose page was missing ``misses`` times in a row, since ``first_before``."""
+    return {r[0] for r in conn.execute(
+        "SELECT ppn FROM page_misses WHERE misses >= ? AND first_at <= ?",
+        (misses, first_before))}
 
 
 def mark_removed(conn: sqlite3.Connection, ppns: Iterable[str]) -> int:
